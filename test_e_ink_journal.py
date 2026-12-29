@@ -221,7 +221,7 @@ print('CALLS', j.epd.calls, flush=True)
 def test_typing_in_a_real_terminal_is_saved(tmp_path: Path, ending: str) -> None:
     master, slave = pty.openpty()
     process = subprocess.Popen(
-        [sys.executable, "-c", RUNNER, str(tmp_path)], stdin=slave, stdout=subprocess.PIPE,
+        [sys.executable, "-u", "-c", RUNNER, str(tmp_path)], stdin=slave, stdout=subprocess.PIPE,
         cwd=Path(__file__).parent, text=True,
         preexec_fn=lambda: (os.setsid(), __import__("fcntl").ioctl(0, __import__("termios").TIOCSCTTY, 0)),
     )

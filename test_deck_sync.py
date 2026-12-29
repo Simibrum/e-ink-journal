@@ -171,7 +171,7 @@ def test_whole_journal_sends_on_quit(server: Server, tmp_path: Path, ending: str
     (tmp_path / "j" / "2026-01-02.txt").write_text("Left over.")
     master, slave = pty.openpty()
     process = subprocess.Popen(
-        [sys.executable, "-c", RUNNER, str(tmp_path)], stdin=slave, stdout=subprocess.PIPE, text=True,
+        [sys.executable, "-u", "-c", RUNNER, str(tmp_path)], stdin=slave, stdout=subprocess.PIPE, text=True,
         cwd=Path(__file__).parent, env={**os.environ, "JOURNAL_SYNC_URL": deck_sync.URL},
     )
     os.close(slave)
