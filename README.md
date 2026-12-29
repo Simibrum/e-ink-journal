@@ -1,2 +1,118 @@
-# e-ink-journal
-A small program to implement an e-ink journal on the Raspberry Pi.
+# E-ink journal
+
+A distraction-free writing deck: a Raspberry Pi, a USB keyboard and an e-ink screen. It boots
+straight into today's page, saves as you type, and sends your words to
+[Twenty Three Zero](https://twenty-three-zero.com) when you finish.
+
+It is for drafting forwards. You see the last 12 lines, and there are no arrow keys.
+
+| Key | Does |
+|---|---|
+| Backspace | deletes a letter |
+| Ctrl+W | deletes a word |
+| Ctrl+D | saves, sends and quits |
+
+## Hardware
+
+- Raspberry Pi. It runs on an original Model B, where the screen, not the Pi, sets the speed: about
+  0.6 seconds an update. That model gives its USB ports little power, so use a plain keyboard.
+- Waveshare 4.2inch e-Paper Module **V2**, black and white, 400×300.
+- Any wired USB keyboard.
+
+| Screen | Pi pin |
+|---|---|
+| VCC | 1 (3.3 V) |
+| GND | 25 |
+| DIN | 19 |
+| CLK | 23 |
+| CS | 24 |
+| DC | 22 |
+| RST | 11 |
+| BUSY | 18 |
+
+## Setting up a new card
+
+Start with Raspberry Pi OS Lite (Bookworm), with SSH and Wi-Fi set up. Then, on the Pi:
+
+```bash
+sudo raspi-config nonint do_spi 0
+sudo apt update
+sudo apt install -y git python3-venv python3-dev swig fonts-dejavu-core \
+    libjpeg-dev zlib1g-dev libfreetype6-dev
+
+git clone --depth 1 https://github.com/waveshareteam/e-Paper ~/e-Paper
+python3 -m venv ~/e-Paper/.venv
+~/e-Paper/.venv/bin/pip install pillow spidev gpiozero lgpio RPi.GPIO
+
+git clone https://github.com/Simibrum/e-ink-journal ~/e_ink_journal
+cp -r ~/e-Paper/RaspberryPi_JetsonNano/python/lib/waveshare_epd ~/e_ink_journal/
+```
+
+Check the screen works with Waveshare's own test:
+
+```bash
+cd ~/e-Paper
+.venv/bin/python RaspberryPi_JetsonNano/python/examples/epd_4in2_V2_test.py
+```
+
+Then have the Pi log in to its own console and start the journal there. SSH logins aren't affected:
+
+```bash
+sudo raspi-config nonint do_boot_behaviour B2
+cat >> ~/.profile <<'END'
+
+# Start the e-ink journal on the Pi's own console only
+if [ "$(tty)" = "/dev/tty1" ]; then
+    ~/e-Paper/.venv/bin/python ~/e_ink_journal/e_ink_journal.py 2>> ~/journal.log
+fi
+END
+sudo reboot
+```
+
+Automatic login means anyone holding the deck can read what is on it.
+
+## Sending to Twenty Three Zero
+
+In the app, make a token under Profile → Connected apps → Phone shortcuts. It can only add to your
+journal, never read it, and you can revoke it there if you lose the deck. Put it on the Pi without it
+showing on screen or staying in the shell's history:
+
+```bash
+mkdir -p ~/.config/e_ink_journal
+read -rsp "Token: " T; (umask 077; echo "$T" > ~/.config/e_ink_journal/token); unset T; echo
+```
+
+Without a token, the journal just saves to the card. Entries are plain text, one file a day, in
+`~/750words_entries`.
+
+- Words go when you quit with Ctrl+D. Anything unsent goes later, and is never sent twice.
+- Sent words are locked on the deck, so change them in the app.
+- The Pi has no clock battery. Until it gets the time over Wi-Fi, the date shows as a guess ("29 December?"),
+  and new words move to the right day once it is known.
+
+With the journal closed, `python3 deck_sync.py status` shows what is unsent, `python3 deck_sync.py`
+sends it, and `python3 deck_sync.py skip` marks everything so far as already sent.
+
+## Updating
+
+```bash
+ssh <pi> e_ink_journal/update.sh
+```
+
+This saves and stops the journal, fetches the latest version and starts it again.
+
+## Tests
+
+No Pi or screen needed:
+
+```bash
+pip install pillow pytest
+pytest
+```
+
+## When something goes wrong
+
+- **Nothing on the screen:** look in `~/journal.log`.
+- **"GPIO busy" or "already running":** another copy is using the screen, probably on the Pi's own console.
+- **Keyboard ignored:** check `lsusb`. Keys only reach the journal on the Pi's own console, not over SSH.
+- **Slow updates:** set `JOURNAL_TIMING=1` when starting it to log how long drawing and the screen take.

@@ -1,0 +1,243 @@
+"""Tests for the e-ink journal. No Pi or screen needed: pytest test_e_ink_journal.py"""
+from __future__ import annotations
+
+import os
+import pty
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import deck_sync
+from e_ink_journal import MARGIN, EInkJournal, apply_keys, last_lines
+
+
+@pytest.fixture(autouse=True)
+def quiet_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """No token and a set clock, unless a test says otherwise. Returns the clock flag's path."""
+    flag = tmp_path / "clock"
+    flag.touch()
+    monkeypatch.setattr(deck_sync, "CLOCK_FLAG", flag)
+    monkeypatch.setattr(deck_sync, "TOKEN_FILE", tmp_path / "token")
+    return flag
+
+
+class FakeEPD:
+    """Stands in for epd4in2_V2.EPD and records what was asked of it."""
+
+    width, height = 400, 300
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def _show(self, name: str, buffer: bytes) -> None:
+        assert len(buffer) == self.width * self.height // 8
+        self.calls.append(name)
+
+    def init(self) -> int:
+        self.calls.append("init")
+        return 0
+
+    def Clear(self) -> None:
+        self.calls.append("clear")
+
+    def display(self, buffer: bytes) -> None:
+        self._show("full", buffer)
+
+    def display_Partial(self, buffer: bytes) -> None:
+        self._show("partial", buffer)
+
+    def sleep(self) -> None:
+        self.calls.append("sleep")
+
+
+@pytest.fixture
+def journal(tmp_path: Path) -> EInkJournal:
+    """A journal with a fake screen and a throwaway folder."""
+    return EInkJournal(epd=FakeEPD(), storage_dir=str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "start, keys, expected",
+    [
+        ("", "héllo £5", "héllo £5"),
+        ("cat", "\x7f", "ca"),
+        ("", "\x7f", ""),
+        ("one two  ", "\x17", "one "),
+        ("a", "\rb", "a\nb"),
+        ("a", "\x1b[A\x1b[3~\x1bOPb", "ab"),
+        ("a", "\x13b", "ab"),
+    ],
+)
+def test_apply_keys(start: str, keys: str, expected: str) -> None:
+    assert apply_keys(start, keys) == (expected, False)
+
+
+def test_sent_text_is_locked() -> None:
+    assert apply_keys("sent new", "\x7f" * 20, locked=5) == ("sent ", False)
+    assert apply_keys("sent new", "\x17\x17", locked=5) == ("sent ", False)
+
+
+def test_ctrl_d_quits() -> None:
+    assert apply_keys("a", "b\x04c") == ("ab", True)
+
+
+def test_last_lines_keeps_the_end_within_width() -> None:
+    lines = last_lines("start\n\n" + "word " * 200 + "END", 35, 12)
+    assert len(lines) == 12
+    assert lines[-1].endswith("END")
+    assert max(map(len, lines)) <= 35
+    assert last_lines("a\n\nb", 35, 12) == ["a", "", "b"]
+
+
+def test_wrapped_lines_have_no_stray_leading_space() -> None:
+    assert last_lines("abcd efgh ij", 4, 5) == ["abcd", "efgh", "ij"]
+    assert last_lines("abcdefghij k", 4, 5) == ["abcd", "efgh", "ij k"]
+    assert last_lines("ab ", 4, 5) == ["ab "]
+
+
+def test_save_and_load(journal: EInkJournal) -> None:
+    journal.save_entry("café\nline two")
+    assert journal.load_current_entry() == "café\nline two"
+    assert not list(Path(journal.storage_dir).glob("*.tmp"))
+
+
+def test_buffer_matches_waveshare_packing(journal: EInkJournal) -> None:
+    """Our fast buffer must equal the driver's own pixel-by-pixel one."""
+    image = journal.render("Some words to pack")
+    pixels, expected = image.load(), bytearray(b"\xff" * 15000)
+    for y in range(300):
+        for x in range(400):
+            if pixels[x, y] == 0:
+                expected[(x + y * 400) // 8] &= ~(0x80 >> (x % 8)) & 0xFF
+    assert image.tobytes() == bytes(expected)
+
+
+def test_reused_lines_match_fresh_ones(journal: EInkJournal, tmp_path: Path) -> None:
+    text = "Wrapping gypsy quays, jumping (yes) " * 9
+    for end in range(0, len(text), 7):
+        journal.render(text[:end])
+    fresh = EInkJournal(epd=FakeEPD(), storage_dir=str(tmp_path))
+    assert journal.render(text).tobytes() == fresh.render(text).tobytes()
+
+
+def test_starts_with_a_single_full_refresh(journal: EInkJournal) -> None:
+    journal.display_text("", full=True)
+    assert journal.epd.calls == ["init", "full"]
+
+
+def test_wakes_panel_after_sleep(journal: EInkJournal) -> None:
+    journal.asleep = True
+    journal.display_text("hi")
+    assert journal.epd.calls[-2:] == ["init", "full"]
+    journal.display_text("hi there")
+    assert journal.epd.calls[-1] == "partial"
+
+
+# --- the date, on a Pi with no clock battery ---
+
+
+def _early_start(tmp_path: Path, flag: Path, monkeypatch, guess: str) -> EInkJournal:
+    """A journal started before the clock was set, when the Pi thought it was ``guess``."""
+    flag.unlink()
+    monkeypatch.setattr(EInkJournal, "today", staticmethod(lambda: guess))
+    return EInkJournal(epd=FakeEPD(), storage_dir=str(tmp_path / "j"))
+
+
+def _clock_arrives(journal: EInkJournal, flag: Path, monkeypatch, day: str) -> None:
+    flag.touch()
+    monkeypatch.setattr(EInkJournal, "today", staticmethod(lambda: day))
+    journal.check_date()
+
+
+@pytest.mark.parametrize("today_so_far, expected", [(None, "fresh words"), ("earlier", "earlier\n\nfresh words")])
+def test_words_move_to_the_right_day(tmp_path, quiet_sync, monkeypatch, today_so_far, expected) -> None:
+    folder = tmp_path / "j"
+    folder.mkdir()
+    (folder / "2026-12-29.txt").write_text("yesterday")
+    if today_so_far:
+        (folder / "2026-12-30.txt").write_text(today_so_far)
+    journal = _early_start(tmp_path, quiet_sync, monkeypatch, "2026-12-29")
+    journal.text, _ = apply_keys(journal.text, "\x7f\x7ffresh words", journal.locked)
+    assert journal.text == "yesterdayfresh words"  # yesterday's words can't be deleted
+    journal.save_entry(journal.text)  # as an autosave would
+
+    _clock_arrives(journal, quiet_sync, monkeypatch, "2026-12-30")
+    assert (folder / "2026-12-29.txt").read_text() == "yesterday"
+    assert (folder / "2026-12-30.txt").read_text() == journal.text == expected
+    assert journal.day == "2026-12-30" and journal.clock_set
+
+
+def test_wrong_guess_leaves_no_stray_file(tmp_path, quiet_sync, monkeypatch) -> None:
+    journal = _early_start(tmp_path, quiet_sync, monkeypatch, "2026-12-20")
+    journal.save_entry("words")
+    journal.text = "words"
+    _clock_arrives(journal, quiet_sync, monkeypatch, "2026-12-30")
+    assert [p.name for p in (tmp_path / "j").glob("*.txt")] == ["2026-12-30.txt"]
+
+
+def test_right_guess_unlocks_unsent_words(tmp_path, quiet_sync, monkeypatch) -> None:
+    folder = tmp_path / "j"
+    folder.mkdir()
+    (folder / "2026-12-29.txt").write_text("this morning")
+    journal = _early_start(tmp_path, quiet_sync, monkeypatch, "2026-12-29")
+    assert journal.locked == len("this morning")
+    _clock_arrives(journal, quiet_sync, monkeypatch, "2026-12-29")
+    assert journal.locked == 0 and journal.text == "this morning"
+
+
+def test_sent_words_stay_locked_after_a_restart(tmp_path) -> None:
+    folder = tmp_path / "j"
+    first = EInkJournal(epd=FakeEPD(), storage_dir=str(folder))
+    first.save_entry("sent words")
+    first.outbox.skip_all()
+    again = EInkJournal(epd=FakeEPD(), storage_dir=str(folder))
+    assert again.text == "sent words\n\n" and again.locked == len("sent words")
+
+
+@pytest.mark.parametrize("status", ["sent 12345 earlier", "not sent: offline", "not sent: day is full", "not sent: refused", "saved, will send later"])
+def test_header_fits(journal: EInkJournal, status: str) -> None:
+    journal.status, journal.clock_set = status, False
+    journal.render("word " * 9999)
+    title = next(image for (line, is_title), image in journal._drawn.items() if is_title and status in line)
+    count = next(image for (line, is_title), image in journal._drawn.items() if is_title and "/750" in line)
+    assert title.width + count.width < journal.width - 2 * MARGIN
+
+
+RUNNER = """
+import sys
+from test_e_ink_journal import FakeEPD
+from e_ink_journal import EInkJournal
+j = EInkJournal(epd=FakeEPD(), storage_dir=sys.argv[1])
+j.run()
+print('CALLS', j.epd.calls, flush=True)
+"""
+
+
+@pytest.mark.parametrize("ending", ["ctrl_d", "ctrl_c", "hangup"])
+def test_typing_in_a_real_terminal_is_saved(tmp_path: Path, ending: str) -> None:
+    master, slave = pty.openpty()
+    process = subprocess.Popen(
+        [sys.executable, "-c", RUNNER, str(tmp_path)], stdin=slave, stdout=subprocess.PIPE,
+        cwd=Path(__file__).parent, text=True,
+        preexec_fn=lambda: (os.setsid(), __import__("fcntl").ioctl(0, __import__("termios").TIOCSCTTY, 0)),
+    )
+    os.close(slave)
+    process.stdout.readline()
+    time.sleep(0.5)
+    for char in "hello wrld\x7f\x7f\x7forld £":
+        os.write(master, char.encode())
+        time.sleep(0.02)
+    time.sleep(0.7)
+    if ending == "ctrl_d":
+        os.write(master, b"\x04")
+    elif ending == "ctrl_c":
+        os.write(master, b"\x03")
+    else:
+        os.close(master)
+    out, _ = process.communicate(timeout=30)
+    assert next(tmp_path.glob("*.txt")).read_text(encoding="utf-8") == "hello world £"
+    assert "partial" in out and out.rstrip().endswith("'sleep']")

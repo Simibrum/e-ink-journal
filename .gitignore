@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Waveshare's drivers: copied in on the Pi, see README.md
+/waveshare_epd/
+
+# Never commit writing, tokens or logs
+*.txt
+token
+*.log
+.sent/
+
