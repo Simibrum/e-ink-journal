@@ -7,6 +7,9 @@ Keys: Backspace, Ctrl+W (delete word), Ctrl+D (save, send and quit).
 
 Words are sent to Twenty Three Zero when you quit; see deck_sync.py. Text that has been
 sent is locked here, so change it in the app instead.
+
+After five minutes without typing the deck dozes: screen and Wi-Fi off. Any key that types
+or moves something wakes it, and that key is kept.
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ import os
 import re
 import select
 import signal
+import subprocess
 import sys
 import termios
 import threading
@@ -38,7 +42,9 @@ SAVE_EVERY = 5.0  # seconds between autosaves while typing
 IDLE_CLEAN = 2.0  # a pause this long is a good moment for a full refresh
 PARTIALS_SOFT = 30  # after this many partial refreshes, clean at the next pause
 PARTIALS_HARD = 150  # after this many, clean even mid-sentence
-IDLE_SLEEP = 300.0  # put the panel to sleep after this long without typing
+IDLE_SLEEP = 300.0  # doze (panel and Wi-Fi off) after this long without typing
+ASLEEP_TICK = 60.0  # how often to look round while dozing; keys are still noticed at once
+WIFI_BACK = 60.0  # after waking, how long Ctrl+D keeps trying while the Wi-Fi reconnects
 IDLE_NEW_DAY = 3 * 3600.0  # typing again after this long, on a later date, starts that day's entry
 RETRY_EVERY = 30.0  # seconds between tries at sending earlier days
 
@@ -52,6 +58,64 @@ def load_font(name: str, size: int) -> Any:
     except OSError:
         logging.warning("%s not found; using Pillow's default font", name)
         return ImageFont.load_default(size)
+
+
+class Wifi:
+    """Turns the Wi-Fi off while the deck dozes, and on again when it wakes."""
+
+    def __init__(self, allowed: bool) -> None:
+        self.allowed = allowed  # only on the deck's own console; over SSH it would cut us off
+        self.off = False
+        self.back_by = 0.0  # until then, being offline may just mean it is still reconnecting
+
+    @staticmethod
+    def in_use() -> bool:
+        """Whether someone is connected over SSH. Assumes so if it can't tell."""
+        try:
+            found = subprocess.run(
+                ["ss", "-Htn", "state", "established", "sport = :22"],
+                capture_output=True, text=True, timeout=10, check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return bool(found.stdout.strip())
+
+    @staticmethod
+    def _rfkill(action: str) -> bool:
+        """Block or unblock the Wi-Fi. Returns whether it worked."""
+        try:
+            subprocess.run(["sudo", "-n", "rfkill", action, "wifi"], capture_output=True, timeout=10, check=True)
+        except (OSError, subprocess.SubprocessError):
+            logging.warning("Couldn't %s the Wi-Fi", action)
+            return False
+        return True
+
+    def turn_off(self) -> None:
+        """Turn it off, unless it is needed."""
+        if self.allowed and not self.off and not self.in_use():
+            self.off = True  # first, so a half-finished attempt is still undone on waking
+            if not self._rfkill("block"):
+                self.allowed = False  # don't keep trying, or fill the log
+                self.turn_on()
+
+    def turn_on(self) -> None:
+        """Turn it back on, if we turned it off."""
+        if self.off and self._rfkill("unblock"):
+            self.off = False
+            self.back_by = time.monotonic() + WIFI_BACK
+
+    def reset(self) -> None:
+        """Undo a block left by a power cut while dozing, as the Pi remembers it across restarts."""
+        if self.allowed:
+            self._rfkill("unblock")
+
+
+def on_console() -> bool:
+    """Whether the keys come from the Pi's own keyboard."""
+    try:
+        return re.fullmatch(r"/dev/tty\d+", os.ttyname(sys.stdin.fileno())) is not None
+    except (OSError, ValueError):
+        return False
 
 
 def apply_keys(text: str, keys: str, locked: int = 0) -> tuple[str, bool]:
@@ -135,6 +199,9 @@ class EInkJournal:
         self.last_key = time.monotonic()
         self.partials = 0
         self.asleep = False
+        self.dozing = False  # only while drawing the last page before a doze
+        # JOURNAL_KEEP_WIFI=1 leaves it on, for a power bank that cuts out when little is drawn
+        self.wifi = Wifi(on_console() and not os.environ.get("JOURNAL_KEEP_WIFI"))
         self._changed = threading.Event()
         self._stop = threading.Event()
         self._sending = threading.Lock()
@@ -221,9 +288,10 @@ class EInkJournal:
         """Draw the header and the end of the text."""
         image = Image.new("1", (self.width, self.height), 1)  # 1-bit, white
         draw = ImageDraw.Draw(image)
-        title = datetime.date.fromisoformat(self.day).strftime("%d %b" if self.status else "%d %B")
+        status = "asleep, press a key" if self.dozing else self.status
+        title = datetime.date.fromisoformat(self.day).strftime("%d %b" if status else "%d %B")
         title += "" if self.clock_set else "?"  # the entry's date, marked while it is a guess
-        title += f" - {self.status}" if self.status else ""
+        title += f" - {status}" if status else ""
         words = f"{len(text.split())}/{WORD_GOAL}"
         image.paste(self._line_image(title, title=True), (MARGIN, 4))
         count = self._line_image(words, title=True)
@@ -256,20 +324,41 @@ class EInkJournal:
             shown = time.monotonic()
             logging.warning("drawing %d ms, screen %d ms", (drawn - started) * 1000, (shown - drawn) * 1000)
 
+    def _doze(self) -> None:
+        """Leave a clean page on the screen, then turn off the panel and the Wi-Fi."""
+        self.dozing = True
+        try:
+            self.display_text(self.text, full=True)
+            self.epd.sleep()
+        finally:  # even if the screen fails, or it would try again twice a second
+            self.dozing = False
+            self.asleep = True
+            self._rest_wifi()
+
+    def _rest_wifi(self) -> None:
+        """Turn the Wi-Fi off, once it has done its job of setting the clock."""
+        if self.clock_set:
+            self.wifi.turn_off()
+
     def _screen_loop(self) -> None:
         """Keep the screen up to date. Runs in its own thread, so slow refreshes never lose keys."""
         while not self._stop.is_set():
-            changed = self._changed.wait(0.5)
+            changed = self._changed.wait(ASLEEP_TICK if self.asleep else 0.5)
             self._changed.clear()
+            if self._stop.is_set():
+                break
             idle = time.monotonic() - self.last_key
             try:
                 if changed:
+                    if idle < IDLE_SLEEP:  # a key, not a message from another thread
+                        self.wifi.turn_on()  # first, as it takes a while to reconnect
                     self.display_text(self.text, full=self.partials >= PARTIALS_HARD)
                 elif self.partials >= PARTIALS_SOFT and idle > IDLE_CLEAN:
                     self.display_text(self.text, full=True)
                 elif not self.asleep and idle > IDLE_SLEEP:
-                    self.epd.sleep()
-                    self.asleep = True
+                    self._doze()
+                elif self.asleep:
+                    self._rest_wifi()  # it may have been needed earlier
             except Exception:  # keep saving words even if the screen fails
                 logging.exception("Screen update failed; your words are still being saved")
 
@@ -277,7 +366,7 @@ class EInkJournal:
         """Send earlier days that never went. Runs in its own thread and keeps trying."""
         token = deck_sync.read_token()
         while token and not self._stop.is_set():
-            if self.clock_set:
+            if self.clock_set and not self.wifi.off:
                 with self._sending:
                     days = [day for day in self.outbox.days() if day != self.day]
                     words, problem = self.outbox.send(token, days)
@@ -297,6 +386,10 @@ class EInkJournal:
             return "saved, will send later"
         with self._sending:
             words, problem = self.outbox.send(token)
+            while problem == "offline" and time.monotonic() < self.wifi.back_by:
+                time.sleep(2)  # Ctrl+D soon after waking: give the Wi-Fi time to reconnect
+                more, problem = self.outbox.send(token)
+                words += more
         if problem:
             return f"not sent: {problem}"
         return f"sent {words} words" if words else "all sent"
@@ -312,6 +405,7 @@ class EInkJournal:
     def run(self) -> None:
         """Read keys until Ctrl+D or Ctrl+C, saving as we go."""
         fd = sys.stdin.fileno()
+        self.wifi.reset()
         self.display_text(self.text, full=True)
         print("750 Words Journal. Type away; Ctrl+D saves, sends and quits.")
 
@@ -331,7 +425,7 @@ class EInkJournal:
             termios.tcsetattr(fd, termios.TCSANOW, mode)
             while not done:
                 self.check_date()
-                if select.select([fd], [], [], 0.5)[0]:
+                if select.select([fd], [], [], ASLEEP_TICK if self.asleep else 0.5)[0]:
                     data = os.read(fd, 1024)
                     if not data:
                         break
@@ -352,7 +446,9 @@ class EInkJournal:
             if self.text != self.saved:
                 self.save_entry(self.text)
             self._stop.set()
+            self._changed.set()  # so a dozing screen thread notices
             screen.join(timeout=15)
+            self.wifi.turn_on()
             try:
                 termios.tcsetattr(fd, termios.TCSADRAIN, original)
             except termios.error:

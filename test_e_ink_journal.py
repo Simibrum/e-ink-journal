@@ -6,13 +6,15 @@ import pty
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 import deck_sync
-from e_ink_journal import MARGIN, EInkJournal, apply_keys, last_lines
+import e_ink_journal
+from e_ink_journal import MARGIN, EInkJournal, Wifi, apply_keys, last_lines
 
 
 @pytest.fixture(autouse=True)
@@ -137,6 +139,106 @@ def test_wakes_panel_after_sleep(journal: EInkJournal) -> None:
     assert journal.epd.calls[-1] == "partial"
 
 
+# --- dozing ---
+
+
+@pytest.fixture
+def radio(journal: EInkJournal, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Lets the journal control a pretend Wi-Fi. Returns what it was told to do."""
+    calls: list[str] = []
+    monkeypatch.setattr(Wifi, "_rfkill", staticmethod(lambda action: calls.append(action) or True))
+    monkeypatch.setattr(Wifi, "in_use", staticmethod(lambda: False))
+    journal.wifi.allowed = True
+    return calls
+
+
+def _wait_for(condition) -> None:
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def test_dozes_when_idle_and_wakes_on_a_key(journal, radio, monkeypatch) -> None:
+    monkeypatch.setattr(e_ink_journal, "IDLE_SLEEP", 0.3)
+    thread = threading.Thread(target=journal._screen_loop, daemon=True)
+    thread.start()
+    _wait_for(lambda: journal.wifi.off)
+    assert journal.epd.calls == ["init", "full", "sleep"] and journal.asleep and radio == ["block"]
+
+    monkeypatch.setattr(e_ink_journal, "IDLE_SLEEP", 300.0)
+    journal.last_key, journal.text = time.monotonic(), "x"  # as run() does for a key
+    journal._changed.set()
+    _wait_for(lambda: len(journal.epd.calls) == 5)
+    assert journal.epd.calls[3:] == ["init", "full"] and radio == ["block", "unblock"]
+    _wait_for(lambda: not journal.asleep)
+    journal._stop.set()
+    journal._changed.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_stopping_does_not_wait_for_a_doze_to_end(journal, radio) -> None:
+    journal.asleep = True
+    thread = threading.Thread(target=journal._screen_loop, daemon=True)
+    thread.start()
+    journal._stop.set()
+    journal._changed.set()
+    thread.join(timeout=2)
+    assert not thread.is_alive() and journal.epd.calls == []
+
+
+def test_wifi_stays_on_until_the_clock_is_set(journal, radio) -> None:
+    journal.clock_set = False
+    journal._doze()
+    assert journal.asleep and radio == []
+    journal.clock_set = True
+    journal._rest_wifi()
+    assert radio == ["block"]
+
+
+def test_wifi_stays_on_for_ssh_and_off_the_console(journal, radio, monkeypatch) -> None:
+    monkeypatch.setattr(Wifi, "in_use", staticmethod(lambda: True))
+    journal._doze()
+    monkeypatch.setattr(Wifi, "in_use", staticmethod(lambda: False))
+    journal.wifi.allowed = False
+    journal._doze()
+    assert journal.asleep and radio == []
+
+
+def test_a_broken_screen_still_dozes(journal, radio, monkeypatch) -> None:
+    def broken() -> None:
+        raise OSError("no screen")
+
+    monkeypatch.setattr(journal.epd, "init", broken)
+    with pytest.raises(OSError):
+        journal._doze()
+    assert journal.asleep and not journal.dozing and radio == ["block"]
+
+
+def test_failed_block_is_undone_and_not_repeated(journal, radio, monkeypatch) -> None:
+    monkeypatch.setattr(Wifi, "_rfkill", staticmethod(lambda action: radio.append(action) or action == "unblock"))
+    journal._doze()
+    journal._rest_wifi()
+    assert radio == ["block", "unblock"] and not journal.wifi.off
+
+
+def test_ctrl_d_after_waking_waits_for_the_wifi(journal, monkeypatch) -> None:
+    deck_sync.TOKEN_FILE.write_text("token")
+    replies = [(0, "offline"), (0, "offline"), (7, "")]
+    monkeypatch.setattr(journal.outbox, "send", lambda token: replies.pop(0))
+    monkeypatch.setattr(e_ink_journal.time, "sleep", lambda seconds: None)
+    journal.wifi.back_by = time.monotonic() + 60
+    assert journal._send_now() == "sent 7 words"
+
+
+def test_ctrl_d_offline_does_not_wait_otherwise(journal, monkeypatch) -> None:
+    deck_sync.TOKEN_FILE.write_text("token")
+    replies = [(0, "offline")]
+    monkeypatch.setattr(journal.outbox, "send", lambda token: replies.pop(0))
+    assert journal._send_now() == "not sent: offline"
+
+
 # --- the date, on a Pi with no clock battery ---
 
 
@@ -198,7 +300,7 @@ def test_sent_words_stay_locked_after_a_restart(tmp_path) -> None:
     assert again.text == "sent words\n\n" and again.locked == len("sent words")
 
 
-@pytest.mark.parametrize("status", ["sent 12345 earlier", "not sent: offline", "not sent: day is full", "not sent: refused", "saved, will send later"])
+@pytest.mark.parametrize("status", ["sent 12345 earlier", "not sent: offline", "not sent: day is full", "not sent: refused", "saved, will send later", "asleep, press a key"])
 def test_header_fits(journal: EInkJournal, status: str) -> None:
     journal.status, journal.clock_set = status, False
     journal.render("word " * 9999)
@@ -241,3 +343,33 @@ def test_typing_in_a_real_terminal_is_saved(tmp_path: Path, ending: str) -> None
     out, _ = process.communicate(timeout=30)
     assert next(tmp_path.glob("*.txt")).read_text(encoding="utf-8") == "hello world £"
     assert "partial" in out and out.rstrip().endswith("'sleep']")
+
+
+DOZER = """
+import sys
+import e_ink_journal
+from test_e_ink_journal import FakeEPD
+e_ink_journal.IDLE_SLEEP = 0.6
+j = e_ink_journal.EInkJournal(epd=FakeEPD(), storage_dir=sys.argv[1])
+j.run()
+print('CALLS', j.epd.calls, flush=True)
+"""
+
+
+@pytest.mark.parametrize("key, kept", [("h", "h"), ("\x1b[A", "")])
+def test_the_key_that_wakes_it_is_kept(tmp_path: Path, key: str, kept: str) -> None:
+    master, slave = pty.openpty()
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", DOZER, str(tmp_path)], stdin=slave, stdout=subprocess.PIPE,
+        cwd=Path(__file__).parent, text=True,
+    )
+    os.close(slave)
+    process.stdout.readline()
+    time.sleep(2.5)  # long enough to doze
+    os.write(master, key.encode())
+    time.sleep(0.2)
+    os.write(master, b"ello\x04")
+    out, _ = process.communicate(timeout=30)
+    os.close(master)
+    assert next(tmp_path.glob("*.txt")).read_text(encoding="utf-8") == kept + "ello"
+    assert "['init', 'full', 'init', 'full', 'sleep', 'init', 'full'" in out  # start, doze, wake

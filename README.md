@@ -93,13 +93,29 @@ Without a token, the journal just saves to the card. Entries are plain text, one
 With the journal closed, `python3 deck_sync.py status` shows what is unsent, `python3 deck_sync.py`
 sends it, and `python3 deck_sync.py skip` marks everything so far as already sent.
 
+## Sleep and battery life
+
+After five minutes without typing, the deck dozes. The page stays on the screen, marked "asleep, press a
+key", while the panel and the Wi-Fi turn off. Any key that types or moves something wakes it, and that
+key is kept. Shift, Ctrl, Alt and Caps Lock on their own don't wake it. The page takes about 3 seconds to
+redraw, but you can carry on typing.
+
+This is not a full suspend: no Pi that suits this deck can suspend and then wake from a USB keyboard. On a
+Model B, the chip that runs the USB ports is one of the biggest drains, and the keyboard needs it.
+
+- **SSH can't reach a dozing deck.** Press a key first. It won't turn the Wi-Fi off while an SSH session is open.
+- **If a power bank cuts out while it dozes,** too little is being drawn. Your words are already saved. Put
+  `JOURNAL_KEEP_WIFI=1` before the Python command in `~/.profile` to leave the Wi-Fi on.
+- **It only dozes while the journal is open,** not after Ctrl+D. For a long break, use `sudo poweroff`; it then
+  needs its power reconnected to start.
+
 ## Updating
 
 ```bash
 ssh <pi> e_ink_journal/update.sh
 ```
 
-This saves and stops the journal, fetches the latest version and starts it again.
+Wake the deck first if it is asleep. This saves and stops the journal, fetches the latest version and starts it again.
 
 ## Tests
 
