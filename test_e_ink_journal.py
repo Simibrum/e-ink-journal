@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import cloud
 import deck_sync
 import e_ink_journal
 from e_ink_journal import MARGIN, EInkJournal, Wifi, apply_keys, last_lines
@@ -24,6 +25,7 @@ def quiet_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     flag.touch()
     monkeypatch.setattr(deck_sync, "CLOCK_FLAG", flag)
     monkeypatch.setattr(deck_sync, "TOKEN_FILE", tmp_path / "token")
+    monkeypatch.setattr(cloud, "ACCOUNT_FILE", tmp_path / "cloud.json")
     return flag
 
 
@@ -72,6 +74,7 @@ def journal(tmp_path: Path) -> EInkJournal:
         ("a", "\rb", "a\nb"),
         ("a", "\x1b[A\x1b[3~\x1bOPb", "ab"),
         ("a", "\x13b", "ab"),
+        ("a", "\x1b[[Bb", "ab"),  # F2 on the Pi's own console
     ],
 )
 def test_apply_keys(start: str, keys: str, expected: str) -> None:
@@ -300,7 +303,7 @@ def test_sent_words_stay_locked_after_a_restart(tmp_path) -> None:
     assert again.text == "sent words\n\n" and again.locked == len("sent words")
 
 
-@pytest.mark.parametrize("status", ["sent 12345 earlier", "not sent: offline", "not sent: day is full", "not sent: refused", "saved, will send later", "asleep, press a key"])
+@pytest.mark.parametrize("status", ["sent 12345 earlier", "not sent: offline", "not sent: day is full", "not sent: refused", "saved, will send later", "asleep, press a key", "saved to Google Drive", "not sent: sign in again"])
 def test_header_fits(journal: EInkJournal, status: str) -> None:
     journal.status, journal.clock_set = status, False
     journal.render("word " * 9999)
@@ -373,3 +376,40 @@ def test_the_key_that_wakes_it_is_kept(tmp_path: Path, key: str, kept: str) -> N
     os.close(master)
     assert next(tmp_path.glob("*.txt")).read_text(encoding="utf-8") == kept + "ello"
     assert "['init', 'full', 'init', 'full', 'sleep', 'init', 'full'" in out  # start, doze, wake
+
+
+def test_settings_open_over_the_page_and_close_again(tmp_path: Path) -> None:
+    """In a real terminal, as F1 is sent by the Pi's own console."""
+    master, slave = pty.openpty()
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", RUNNER, str(tmp_path)], stdin=slave, stdout=subprocess.PIPE,
+        cwd=Path(__file__).parent, text=True, env={**os.environ, "HOME": str(tmp_path)},
+    )
+    os.close(slave)
+    process.stdout.readline()
+    time.sleep(0.5)
+    for keys in (b"before ", b"\x1b[[A", b"xyz", b"\x1b", b"after", b"\x04"):
+        os.write(master, keys)
+        time.sleep(0.7)
+    process.communicate(timeout=30)
+    os.close(master)
+    assert next(tmp_path.glob("*.txt")).read_text(encoding="utf-8") == "before after"
+
+
+def test_a_settings_page_replaces_the_writing(journal: EInkJournal, monkeypatch) -> None:
+    shown = []
+    monkeypatch.setattr(journal.epd, "display", shown.append)
+    page = e_ink_journal.Image.new("1", (400, 300), 0)
+    journal.page = page
+    journal.display_text("words", full=True)
+    journal.page = None
+    journal.display_text("words", full=True)
+    assert shown == [page.tobytes(), journal.render("words").tobytes()]
+
+
+def test_cloud_only_deck_says_where_it_went(journal, monkeypatch) -> None:
+    monkeypatch.setattr(cloud, "connected", lambda: object())
+    results = [("Google Drive", "offline"), ("Google Drive", "")]
+    monkeypatch.setattr(journal, "_copy", lambda days=None: results.pop(0))
+    assert journal._send_now() == "not sent: offline"
+    assert journal._send_now() == "saved to Google Drive"

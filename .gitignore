@@ -230,4 +230,6 @@ __marimo__/
 token
 *.log
 .sent/
-
+.cloud/
+apps.json
+cloud.json
