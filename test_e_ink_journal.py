@@ -226,6 +226,24 @@ def test_failed_block_is_undone_and_not_repeated(journal, radio, monkeypatch) ->
     assert radio == ["block", "unblock"] and not journal.wifi.off
 
 
+def test_a_block_left_by_a_power_cut_is_cleared_when_the_adapter_appears(radio, monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(e_ink_journal, "WIFI_CHECK", 0.0)
+    monkeypatch.setattr(Wifi, "switches", tmp_path / "rfkill")
+    wifi = Wifi(allowed=False, console=True)  # even with JOURNAL_KEEP_WIFI=1
+    wifi.recover()
+    assert radio == []  # the USB adapter isn't there yet
+    for name, kind in (("rfkill0", "bluetooth"), ("rfkill1", "wlan")):
+        (tmp_path / "rfkill" / name).mkdir(parents=True)
+        (tmp_path / "rfkill" / name / "type").write_text(kind + "\n")
+        (tmp_path / "rfkill" / name / "soft").write_text("1\n")
+        wifi.recover()
+    assert radio == ["unblock"]
+    wifi.off = True  # our own block, while dozing
+    wifi.recover()
+    Wifi(allowed=False, console=False).recover()
+    assert radio == ["unblock"]
+
+
 def test_ctrl_d_after_waking_waits_for_the_wifi(journal, monkeypatch) -> None:
     deck_sync.TOKEN_FILE.write_text("token")
     replies = [(0, "offline"), (0, "offline"), (7, "")]
