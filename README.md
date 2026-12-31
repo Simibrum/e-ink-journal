@@ -10,8 +10,8 @@ It is for drafting forwards. You see the last 12 lines, and there are no arrow k
 |---|---|
 | Backspace | deletes a letter |
 | Ctrl+W | deletes a word |
-| Ctrl+D | saves, sends and quits |
-| F1 or Ctrl+O | opens the settings: Wi-Fi, Google Drive and OneDrive |
+| Ctrl+D | saves and sends, then you can carry on |
+| F1 or Ctrl+O | opens the settings: Wi-Fi, Google Drive, OneDrive and turning off |
 
 ## Hardware
 
@@ -92,6 +92,11 @@ shows. After that, Ctrl+D copies each day's writing to its own text file.
   its access in your Google or Microsoft account. After a long gap (six months for Google, 90 days for
   OneDrive) you may need to connect again.
 
+A small cloud at the top right shows where things stand: dots mean there are words waiting to go, an arrow
+means they are being sent, and a solid cloud with a tick means everything has arrived. An exclamation mark means
+something went wrong, and the top line says what. The tick means the cloud has your words; a folder synced to your
+computer may take a little longer to show them. There is no icon if the deck isn't set up to send anywhere.
+
 ### App IDs
 
 Each provider needs to know which app is asking, so the settings say "Not available on this deck yet" until
@@ -125,12 +130,13 @@ read -rsp "Token: " T; (umask 077; echo "$T" > ~/.config/e_ink_journal/token); u
 Without a token, the journal just saves to the card. Entries are plain text, one file a day, in
 `~/750words_entries`.
 
-- Words go when you quit with Ctrl+D. Anything unsent goes later, and is never sent twice.
+- Words go when you press Ctrl+D. Anything unsent goes later, and is never sent twice.
 - Sent words are locked on the deck, so change them in the app.
 - The Pi has no clock battery. Until it gets the time over Wi-Fi, the date shows as a guess ("29 December?"),
   and new words move to the right day once it is known.
 
-With the journal closed, `python3 deck_sync.py status` shows what is unsent, `python3 deck_sync.py`
+The deck's keyboard only works the journal, so use SSH for anything else. To close the journal, run
+`pkill -TERM -f e_ink_journal.py`; `sudo systemctl restart getty@tty1` opens it again. With it closed, `python3 deck_sync.py status` shows what is unsent, `python3 deck_sync.py`
 sends it, and `python3 deck_sync.py skip` marks everything so far as already sent.
 
 ## Sleep and battery life
@@ -147,8 +153,7 @@ Model B, the chip that runs the USB ports is one of the biggest drains, and the 
 - **SSH can't reach a dozing deck with built-in Wi-Fi.** Press a key first. It won't turn the Wi-Fi off while an SSH session is open.
 - **If a power bank cuts out while it dozes,** too little is being drawn. Your words are already saved. Put
   `JOURNAL_KEEP_WIFI=1` before the Python command in `~/.profile` to leave the Wi-Fi on.
-- **It only dozes while the journal is open,** not after Ctrl+D. For a long break, use `sudo poweroff`; it then
-  needs its power reconnected to start.
+- **For a long break,** press F1, then 4, to turn it off. It needs its power reconnected to start again.
 
 ## Updating
 

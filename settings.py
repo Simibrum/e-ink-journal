@@ -59,12 +59,14 @@ class Settings:
     keys and returns them, or "". It raises Close if the keyboard has gone.
     """
 
-    def __init__(self, show: Callable[[Image.Image, bool], None], read: Callable[[float], str], title_font, body_font) -> None:
+    def __init__(self, show: Callable[[Image.Image, bool], None], read: Callable[[float], str], title_font, body_font,
+                 turn_off: Callable[[], None]) -> None:
         self.show = show
         self.leaves_ghost = False  # whether the page showing now needs clearing properly
         self.read = read
         self.title_font = title_font
         self.body_font = body_font
+        self.turn_off = turn_off
 
     def page(self, title: str, lines: list[str], picture: Image.Image | None = None) -> None:
         """Show a page. A picture goes at the bottom left, under the text."""
@@ -140,14 +142,19 @@ class Settings:
                         "Copy my writing to:",
                         f"2  Google Drive: {state['google']}",
                         f"3  OneDrive: {state['onedrive']}", "",
+                        "4  Turn off", "",
                         "Esc: back to writing",
                     ],
-                    "123",
+                    "1234",
                 )
                 if not choice:
                     return
                 if choice == "1":
                     self.wifi()
+                elif choice == "4":
+                    self.page("Turn off", ["Turning off...", "", "Wait 30 seconds before you", "unplug it."])
+                    self.turn_off()
+                    return
                 else:
                     self.account({"2": "google", "3": "onedrive"}[choice])
         except Close:

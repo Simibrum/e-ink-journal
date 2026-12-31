@@ -204,7 +204,7 @@ def main() -> int:
         return 0
     lock = only_one(STORAGE_DIR)
     if lock is None:
-        print("The journal is running. Quit it with Ctrl+D first.")
+        print("The journal is running. Press Ctrl+D on the deck to send, or see the README to close it.")
         return 1
     if command == "skip":
         print(f"Marked {outbox.skip_all()} day(s) as already sent.")

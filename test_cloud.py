@@ -180,7 +180,9 @@ def test_sign_in_refused(server: Pretend, error: str, words: str) -> None:
 def test_copies_updates_and_skips(server: Pretend, copy) -> None:
     write(copy, "2026-12-30", "café £5")
     write(copy, "2026-12-31", "one")
+    assert copy().pending()
     assert copy().send() == (2, "")
+    assert not copy().pending()
     write(copy, "2026-12-31", "one two")
     assert copy().send() == (1, "")
     assert server.texts() == {"2026-12-30.txt": "café £5", "2026-12-31.txt": "one two"}

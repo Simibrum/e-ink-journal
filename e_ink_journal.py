@@ -3,9 +3,10 @@
 Keys come from the terminal the script runs in, so it works over SSH and from a
 USB keyboard on the Pi's own console.
 
-Keys: Backspace, Ctrl+W (delete word), Ctrl+D (save, send and quit), F1 or Ctrl+O (settings).
+Keys: Backspace, Ctrl+W (delete word), Ctrl+D (save and send), F1 or Ctrl+O (settings).
+On the deck itself the page stays open after Ctrl+D; over SSH it closes.
 
-Words are sent when you quit: to Twenty Three Zero (deck_sync.py), and to Google Drive or
+Words are sent on Ctrl+D: to Twenty Three Zero (deck_sync.py), and to Google Drive or
 OneDrive (cloud.py). Text that has been
 sent to Twenty Three Zero is locked here, so change it in the app instead.
 
@@ -28,7 +29,7 @@ import threading
 import time
 import tty
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -63,6 +64,29 @@ def load_font(name: str, size: int) -> Any:
     except OSError:
         logging.warning("%s not found; using Pillow's default font", name)
         return ImageFont.load_default(size)
+
+
+def sync_icon(state: str) -> Image.Image:
+    """A small cloud: dots for waiting, an arrow for sending, a tick for done, "!" for a problem."""
+    big = Image.new("1", (112, 72), 1)  # drawn large, then shrunk, for smoother curves
+    draw = ImageDraw.Draw(big)
+    parts = ((4, 26, 52, 68), (26, 4, 82, 60), (62, 22, 108, 68))
+    for grow, fill in ((0, 0), (6, 0 if state == "done" else 1)):  # an outline, then its inside
+        for left, top, right, bottom in parts:
+            draw.ellipse((left + grow, top + grow, right - grow, bottom - grow), fill=fill)
+        draw.rectangle((26, 40 + grow, 86, 68 - grow), fill=fill)
+    if state == "waiting":
+        for x in (36, 54, 72):
+            draw.rectangle((x, 42, x + 7, 49), fill=0)
+    elif state == "sending":
+        draw.polygon([(57, 18), (38, 38), (76, 38)], fill=0)
+        draw.rectangle((53, 36, 61, 58), fill=0)
+    elif state == "done":
+        draw.line([(36, 40), (50, 54), (78, 24)], fill=1, width=9)
+    elif state == "problem":
+        draw.rectangle((53, 16, 61, 42), fill=0)
+        draw.rectangle((53, 49, 61, 57), fill=0)
+    return big.convert("L").resize((28, 18), Image.Resampling.BOX).point(lambda v: 255 if v > 127 else 0).convert("1")
 
 
 class Wifi:
@@ -210,6 +234,10 @@ class EInkJournal:
         os.makedirs(self.storage_dir, exist_ok=True)
         self.outbox = deck_sync.Outbox(Path(self.storage_dir))
         self.status = ""  # shown beside the date
+        self.sync = ""  # "sending" or "problem"; otherwise worked out from the text
+        self.synced: str | None = None  # today's text when everything was last known to be sent
+        self.syncs = bool(deck_sync.read_token() or cloud.connected())  # whether there is anywhere to send to
+        self._icons: dict[str, Image.Image] = {}
         self.clock_set = deck_sync.clock_is_set()  # until then, today's date is a guess
         self.open_day(self.today())  # fixed here, so midnight can't split an entry
 
@@ -240,6 +268,7 @@ class EInkJournal:
         self.dozing = False  # only while drawing the last page before a doze
         # JOURNAL_KEEP_WIFI=1 leaves it on, for a power bank that cuts out when little is drawn
         console = on_console()
+        self.stays_open = console  # there is nothing else to show there, so closing would look like a crash
         self.wifi = Wifi(console and not os.environ.get("JOURNAL_KEEP_WIFI"), console)
         self._changed = threading.Event()
         self._stop = threading.Event()
@@ -264,6 +293,25 @@ class EInkJournal:
         # While the date is a guess, lock everything: new words may turn out to belong elsewhere
         self.locked = min(sent, len(text)) if self.clock_set else len(text)
         self.text = text
+
+    def check_synced(self) -> None:
+        """Work out whether everything has been sent, without using the network."""
+        provider = cloud.connected()
+        token = deck_sync.read_token()
+        self.syncs = bool(token or provider)
+        try:
+            text = self.saved.rstrip()
+            waiting = bool(token) and any(self.outbox.unsent(day).strip() for day in self.outbox.days())
+            waiting = waiting or (provider is not None and cloud.CloudCopy(self.outbox, provider).pending())
+            self.synced = None if waiting else text
+        except (OSError, ValueError):
+            self.synced = None
+
+    def sync_state(self) -> str:
+        """Which icon to show, or "" if the deck isn't set up to send anywhere."""
+        if not self.syncs:
+            return ""
+        return self.sync or ("done" if self.synced == self.text.rstrip() else "waiting")
 
     def check_date(self) -> None:
         """Once the clock is right, move this session's words to the right day if need be."""
@@ -334,7 +382,14 @@ class EInkJournal:
         words = f"{len(text.split())}/{WORD_GOAL}"
         image.paste(self._line_image(title, title=True), (MARGIN, 4))
         count = self._line_image(words, title=True)
+        state = self.sync_state()
+        taken = self._line_image(title, title=True).width + count.width + (34 if state else 0)
+        if taken > self.width - 2 * MARGIN:  # a long message: leave out the goal
+            count = self._line_image(words.partition("/")[0], title=True)
         image.paste(count, (self.width - MARGIN - count.width, 4))
+        if state:
+            icon = self._icons.setdefault(state, sync_icon(state))
+            image.paste(icon, (self.width - MARGIN - count.width - icon.width - 6, 4))
         draw.line((MARGIN, 25, self.width - MARGIN, 25), fill=0)
 
         for row, line in enumerate(last_lines(text + "_", self.columns, self.rows)):
@@ -405,6 +460,7 @@ class EInkJournal:
     def _catch_up(self) -> None:
         """Send earlier days that never went. Runs in its own thread and keeps trying."""
         token = deck_sync.read_token()
+        self._refresh_icon()
         while (token or cloud.connected()) and not self._stop.is_set():
             if self.clock_set and not self.wifi.off:
                 with self._sending:
@@ -414,9 +470,21 @@ class EInkJournal:
                 if words:
                     self.status = f"sent {words} earlier"
                     self._changed.set()
+                failed = next((p for p in (problem, cloud_problem) if p and p != "offline"), "")
+                if failed:  # such as a sign-in that ran out; being offline just after starting is normal
+                    self.sync, self.status = "problem", f"not sent: {failed}"
+                    self._changed.set()
+                self._refresh_icon()
                 if "offline" not in (problem, cloud_problem):
                     return
             self._stop.wait(RETRY_EVERY)
+
+    def _refresh_icon(self) -> None:
+        """Check what has been sent, and redraw only if the icon changes."""
+        before = self.sync_state()
+        self.check_synced()
+        if self.sync_state() != before:
+            self._changed.set()
 
     def _copy(self, days: list[str] | None = None) -> tuple[str, str]:
         """Copy days to Google Drive or OneDrive. Returns its name, or "" if none, and any problem."""
@@ -466,6 +534,30 @@ class EInkJournal:
         self.last_key = time.monotonic()
         return self._decoder.decode(data) if data else None
 
+    def _turn_off(self) -> None:
+        """Shut the Pi down. It tells the journal to stop, which saves the writing first."""
+        self.status = "turned off"
+        subprocess.run(["sudo", "-n", "systemctl", "poweroff"], capture_output=True, timeout=30, check=True)
+
+    def _send_and_stay(self) -> None:
+        """Save and send, then carry on. Keys typed meanwhile wait their turn."""
+        if self.text != self.saved:
+            self.save_entry(self.text)
+        self.wifi.turn_on()
+        self._send_and_report(self._changed.set)
+        if self.clock_set:
+            self.open_day(self.day)  # locks what was sent, and starts a new paragraph after it
+        self.last_key = time.monotonic()
+
+    def _send_and_report(self, redraw: Callable[[], None]) -> None:
+        """Send everything, showing how it is going."""
+        self.status, self.sync = "sending...", "sending"
+        redraw()
+        self.status = self._send_now()
+        self.sync = "problem" if self.status.startswith("not sent") else ""
+        self.check_synced()
+        redraw()
+
     def _open_settings(self, fd: int) -> None:
         """Show the settings until they are closed, then go back to the writing."""
         def show(image: Image.Image, clean: bool) -> None:
@@ -483,22 +575,26 @@ class EInkJournal:
             return keys
 
         try:
-            settings.Settings(show, read, self.font_title, self.font_body).run()
+            settings.Settings(show, read, self.font_title, self.font_body, self._turn_off).run()
         except Exception:
             logging.exception("The settings failed")
         finally:
+            self.sync = ""  # they may have just put it right
+            if self.status.startswith("not sent"):
+                self.status = ""
+            self.check_synced()
             self.page = None
             self.partials = PARTIALS_HARD  # a full refresh, so no password lingers on the screen
             self._changed.set()
 
     # shows words as they are typed, instead of after Ctrl+D
     def run(self) -> None:
-        """Read keys until Ctrl+D or Ctrl+C, saving as we go."""
+        """Read keys until told to stop, saving as we go. Over SSH, Ctrl+D or Ctrl+C also stops it."""
         fd = sys.stdin.fileno()
         if not self.outbox.days():
             self.status = "F1 for settings"  # a new deck; goes once they start typing
         self.display_text(self.text, full=True)
-        print("750 Words Journal. Type away; Ctrl+D saves, sends and quits.")
+        print("750 Words Journal. Type away; Ctrl+D saves and sends.")
 
         for name in (signal.SIGTERM, signal.SIGHUP):  # shutdown, or SSH dropping
             signal.signal(name, signal.default_int_handler)
@@ -513,6 +609,8 @@ class EInkJournal:
             tty.setcbreak(fd)
             mode = termios.tcgetattr(fd)
             mode[0] &= ~termios.IXON  # stop Ctrl+S freezing the terminal
+            if self.stays_open:
+                mode[3] &= ~termios.ISIG  # Ctrl+C or Ctrl+Z would leave a page that ignores the keyboard
             termios.tcsetattr(fd, termios.TCSANOW, mode)
             while not done:
                 self.check_date()
@@ -529,10 +627,14 @@ class EInkJournal:
                     self.last_key = time.monotonic()
                     keys = self._decoder.decode(data)
                     opening = SETTINGS_KEYS.search(keys)
+                    before = self.text
                     self.text, done = apply_keys(self.text, keys[: opening.start()] if opening else keys, self.locked)
-                    if self.status == "F1 for settings" and self.text:
-                        self.status = ""
+                    if self.text != before and not self.sync:
+                        self.status = ""  # old news
                     self._changed.set()
+                    if done and self.stays_open:
+                        done = False
+                        self._send_and_stay()
                     if opening and not done:
                         if self.text != self.saved:
                             self.save_entry(self.text)
@@ -554,9 +656,7 @@ class EInkJournal:
             except termios.error:
                 pass  # the terminal has gone, for example when SSH drops
             if done:  # only on Ctrl+D, so shutting down is never held up by the network
-                self.status = "sending..."
-                self._show()
-                self.status = self._send_now()
+                self._send_and_report(self._show)
                 print(self.status.capitalize())
             if done or not self.asleep:
                 self._show(full=True)

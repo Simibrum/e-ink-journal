@@ -334,11 +334,64 @@ def test_sent_words_stay_locked_after_a_restart(tmp_path) -> None:
 
 @pytest.mark.parametrize("status", ["sent 12345 earlier", "not sent: offline", "not sent: day is full", "not sent: refused", "saved, will send later", "asleep, press a key", "saved to Google Drive", "not sent: sign in again"])
 def test_header_fits(journal: EInkJournal, status: str) -> None:
+    journal.syncs = True
     journal.status, journal.clock_set = status, False
     journal.render("word " * 9999)
     title = next(image for (line, is_title), image in journal._drawn.items() if is_title and status in line)
-    count = next(image for (line, is_title), image in journal._drawn.items() if is_title and "/750" in line)
-    assert title.width + count.width < journal.width - 2 * MARGIN
+    count = min((i for (line, is_title), i in journal._drawn.items() if line in ("9999", "9999/750")), key=lambda i: i.width)
+    assert title.width + count.width + 28 + 6 <= journal.width - 2 * MARGIN
+
+
+def test_icon_follows_what_has_been_sent(journal: EInkJournal) -> None:
+    assert journal.sync_state() == ""  # nowhere to send to
+    journal.save_entry("words")
+    journal.text = "words"
+    deck_sync.TOKEN_FILE.write_text("token")
+    journal.check_synced()
+    assert journal.sync_state() == "waiting"
+    journal.outbox.skip_all()
+    journal.check_synced()
+    assert journal.sync_state() == "done"
+    journal.text = "words and more"
+    assert journal.sync_state() == "waiting"
+    journal.sync = "problem"
+    assert journal.sync_state() == "problem"
+
+
+def test_icons_all_differ() -> None:
+    icons = {e_ink_journal.sync_icon(s).tobytes() for s in ("waiting", "sending", "done", "problem")}
+    assert len(icons) == 4
+
+
+def test_a_lapsed_sign_in_shows_at_startup(journal: EInkJournal, monkeypatch) -> None:
+    monkeypatch.setattr(cloud, "connected", lambda: object())
+    monkeypatch.setattr(journal, "check_synced", lambda: setattr(journal, "syncs", True))
+    monkeypatch.setattr(journal, "_copy", lambda days=None: ("Google Drive", "sign in again"))
+    journal._catch_up()
+    assert journal.sync_state() == "problem" and journal.status == "not sent: sign in again"
+
+
+def test_ctrl_d_sends_and_leaves_the_page_open(tmp_path: Path) -> None:
+    """As on the deck's own console, where Ctrl+C is ignored too."""
+    runner = "from pathlib import Path\nimport deck_sync" + RUNNER.replace("j.run()", "deck_sync.CLOCK_FLAG = Path(sys.argv[1])\nj.clock_set = j.stays_open = True\nj._send_now = lambda: j.outbox.skip_all() and 'all sent'\nj.run()")
+    master, slave = pty.openpty()
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", runner, str(tmp_path)], stdin=slave, stdout=subprocess.PIPE,
+        cwd=Path(__file__).parent, text=True, env={**os.environ, "HOME": str(tmp_path)},
+        preexec_fn=lambda: (os.setsid(), __import__("fcntl").ioctl(0, __import__("termios").TIOCSCTTY, 0)),
+    )
+    os.close(slave)
+    process.stdout.readline()
+    time.sleep(0.5)
+    for keys in (b"one", b"\x04", b"\x03", b"\x7f\x7f\x7f\x7f\x7ftwo"):  # what was sent can't be deleted
+        os.write(master, keys)
+        time.sleep(0.7)
+    assert process.poll() is None
+    process.send_signal(signal.SIGTERM)
+    process.communicate(timeout=30)
+    os.close(master)
+    text = next(tmp_path.glob("*.txt")).read_text(encoding="utf-8")
+    assert text == "onetwo"
 
 
 RUNNER = """
