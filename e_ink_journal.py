@@ -3,10 +3,11 @@
 Keys come from the terminal the script runs in, so it works over SSH and from a
 USB keyboard on the Pi's own console.
 
-Keys: Backspace, Ctrl+W (delete word), Ctrl+D (save, send and quit).
+Keys: Backspace, Ctrl+W (delete word), Ctrl+D (save, send and quit), F1 or Ctrl+O (settings).
 
-Words are sent to Twenty Three Zero when you quit; see deck_sync.py. Text that has been
-sent is locked here, so change it in the app instead.
+Words are sent when you quit: to Twenty Three Zero (deck_sync.py), and to Google Drive or
+OneDrive (cloud.py). Text that has been
+sent to Twenty Three Zero is locked here, so change it in the app instead.
 
 After five minutes without typing the deck dozes: screen and Wi-Fi off. Any key that types
 or moves something wakes it, and that key is kept.
@@ -31,7 +32,9 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+import cloud
 import deck_sync
+import settings
 
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 MARGIN = 10
@@ -48,7 +51,8 @@ WIFI_BACK = 60.0  # after waking, how long Ctrl+D keeps trying while the Wi-Fi r
 IDLE_NEW_DAY = 3 * 3600.0  # typing again after this long, on a later date, starts that day's entry
 RETRY_EVERY = 30.0  # seconds between tries at sending earlier days
 
-_ESCAPES = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|O.|.)?")
+SETTINGS_KEYS = re.compile(r"\x0f|\x1bOP|\x1b\[11~|\x1b\[\[A")  # Ctrl+O, and F1 as different terminals send it
+_ESCAPES = re.compile(r"\x1b(?:\[\[.|\[[0-9;?]*[ -/]*[@-~]|O.|.)?")
 
 
 def load_font(name: str, size: int) -> Any:
@@ -199,6 +203,7 @@ class EInkJournal:
         self.last_key = time.monotonic()
         self.partials = 0
         self.asleep = False
+        self.page: Image.Image | None = None  # a settings page, shown in place of the writing
         self.dozing = False  # only while drawing the last page before a doze
         # JOURNAL_KEEP_WIFI=1 leaves it on, for a power bank that cuts out when little is drawn
         self.wifi = Wifi(on_console() and not os.environ.get("JOURNAL_KEEP_WIFI"))
@@ -309,7 +314,8 @@ class EInkJournal:
         all 120,000 pixels in Python, which is slow on an early Pi.
         """
         started = time.monotonic()
-        buffer = self.render(text).tobytes()
+        page = self.page
+        buffer = (self.render(text) if page is None else page).tobytes()
         drawn = time.monotonic()
         if full or self.asleep:
             self.epd.init()  # wakes the panel and undoes the partial-refresh settings
@@ -365,33 +371,50 @@ class EInkJournal:
     def _catch_up(self) -> None:
         """Send earlier days that never went. Runs in its own thread and keeps trying."""
         token = deck_sync.read_token()
-        while token and not self._stop.is_set():
+        while (token or cloud.connected()) and not self._stop.is_set():
             if self.clock_set and not self.wifi.off:
                 with self._sending:
                     days = [day for day in self.outbox.days() if day != self.day]
-                    words, problem = self.outbox.send(token, days)
+                    words, problem = self.outbox.send(token, days) if token else (0, "")
+                    _, cloud_problem = self._copy(days)
                 if words:
                     self.status = f"sent {words} earlier"
                     self._changed.set()
-                if problem != "offline":
+                if "offline" not in (problem, cloud_problem):
                     return
             self._stop.wait(RETRY_EVERY)
+
+    def _copy(self, days: list[str] | None = None) -> tuple[str, str]:
+        """Copy days to Google Drive or OneDrive. Returns its name, or "" if none, and any problem."""
+        provider = cloud.connected()
+        if provider is None:
+            return "", ""
+        try:
+            return provider.name, cloud.CloudCopy(self.outbox, provider).send(days)[1]
+        except Exception:  # never let this stop the deck finishing properly
+            logging.exception("Copying to %s failed", provider.name)
+            return provider.name, "see the log"
 
     def _send_now(self) -> str:
         """Send everything unsent. Returns a few words on how it went."""
         token = deck_sync.read_token()
-        if not token:
+        if not token and cloud.connected() is None:
             return "saved"
         if not self.clock_set:
             return "saved, will send later"
         with self._sending:
-            words, problem = self.outbox.send(token)
-            while problem == "offline" and time.monotonic() < self.wifi.back_by:
+            words, problem = self.outbox.send(token) if token else (0, "")
+            copied_to, cloud_problem = self._copy()
+            while "offline" in (problem, cloud_problem) and time.monotonic() < self.wifi.back_by:
                 time.sleep(2)  # Ctrl+D soon after waking: give the Wi-Fi time to reconnect
-                more, problem = self.outbox.send(token)
-                words += more
-        if problem:
-            return f"not sent: {problem}"
+                if token:
+                    more, problem = self.outbox.send(token)
+                    words += more
+                copied_to, cloud_problem = self._copy()
+        if problem or cloud_problem:
+            return f"not sent: {problem or cloud_problem}"
+        if copied_to and not token:
+            return f"saved to {copied_to}"
         return f"sent {words} words" if words else "all sent"
 
     def _show(self, full: bool = False) -> None:
@@ -401,11 +424,44 @@ class EInkJournal:
         except Exception:
             logging.exception("Screen update failed")
 
+    def _read(self, fd: int, timeout: float) -> str | None:
+        """Wait for keys and return them, "" if none came, or None if the keyboard has gone."""
+        if not select.select([fd], [], [], timeout)[0]:
+            return ""
+        data = os.read(fd, 1024)
+        self.last_key = time.monotonic()
+        return self._decoder.decode(data) if data else None
+
+    def _open_settings(self, fd: int) -> None:
+        """Show the settings until they are closed, then go back to the writing."""
+        def show(image: Image.Image) -> None:
+            self.page = image
+            self.last_key = time.monotonic()  # stay awake while waiting for a phone
+            self._changed.set()
+
+        def read(timeout: float) -> str:
+            keys = self._read(fd, timeout)
+            if keys is None:
+                raise settings.Close
+            self.last_key = time.monotonic()
+            return keys
+
+        try:
+            settings.Settings(show, read, self.font_title, self.font_body).run()
+        except Exception:
+            logging.exception("The settings failed")
+        finally:
+            self.page = None
+            self.partials = PARTIALS_HARD  # a full refresh, so no password lingers on the screen
+            self._changed.set()
+
     # shows words as they are typed, instead of after Ctrl+D
     def run(self) -> None:
         """Read keys until Ctrl+D or Ctrl+C, saving as we go."""
         fd = sys.stdin.fileno()
         self.wifi.reset()
+        if not self.outbox.days():
+            self.status = "F1 for settings"  # a new deck; goes once they start typing
         self.display_text(self.text, full=True)
         print("750 Words Journal. Type away; Ctrl+D saves, sends and quits.")
 
@@ -414,7 +470,7 @@ class EInkJournal:
         screen = threading.Thread(target=self._screen_loop, daemon=True)
         screen.start()
         threading.Thread(target=self._catch_up, daemon=True).start()
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
         original = termios.tcgetattr(fd)
         last_save = time.monotonic()
         done = False
@@ -435,8 +491,16 @@ class EInkJournal:
                             self.save_entry(self.text)
                         self.open_day(self.today())
                     self.last_key = time.monotonic()
-                    self.text, done = apply_keys(self.text, decoder.decode(data), self.locked)
+                    keys = self._decoder.decode(data)
+                    opening = SETTINGS_KEYS.search(keys)
+                    self.text, done = apply_keys(self.text, keys[: opening.start()] if opening else keys, self.locked)
+                    if self.status == "F1 for settings" and self.text:
+                        self.status = ""
                     self._changed.set()
+                    if opening and not done:
+                        if self.text != self.saved:
+                            self.save_entry(self.text)
+                        self._open_settings(fd)
                 if self.text != self.saved and time.monotonic() - last_save > SAVE_EVERY:
                     self.save_entry(self.text)
                     last_save = time.monotonic()

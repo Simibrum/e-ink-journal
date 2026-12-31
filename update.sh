@@ -15,7 +15,7 @@ main() {
 
     # Check the new version at least parses before stopping anything
     local file
-    for file in e_ink_journal.py deck_sync.py; do
+    for file in $(git ls-tree --name-only origin/main | grep '\.py$'); do
         git show "origin/main:$file" | python3 -c 'import ast, sys; ast.parse(sys.stdin.read())' 2>/dev/null ||
             { echo "The new $file is broken. Still on $old."; exit 1; }
     done

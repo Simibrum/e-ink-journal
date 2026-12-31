@@ -1,8 +1,8 @@
 # E-ink journal
 
 A distraction-free writing deck: a Raspberry Pi, a USB keyboard and an e-ink screen. It boots
-straight into today's page, saves as you type, and sends your words to
-[Twenty Three Zero](https://twenty-three-zero.com) when you finish.
+straight into today's page, saves as you type, and when you finish it copies
+your words to Google Drive, OneDrive or [Twenty Three Zero](https://twenty-three-zero.com).
 
 It is for drafting forwards. You see the last 12 lines, and there are no arrow keys.
 
@@ -11,6 +11,7 @@ It is for drafting forwards. You see the last 12 lines, and there are no arrow k
 | Backspace | deletes a letter |
 | Ctrl+W | deletes a word |
 | Ctrl+D | saves, sends and quits |
+| F1 or Ctrl+O | opens the settings: Wi-Fi, Google Drive and OneDrive |
 
 ## Hardware
 
@@ -70,6 +71,45 @@ sudo reboot
 ```
 
 Automatic login means anyone holding the deck can read what is on it.
+
+## Wi-Fi
+
+Press F1, then 1, and choose a network. The deck stores a scrambled form of the password that only works for
+that network (a WPA3-only network needs the password itself). Networks that ask for a username, as many
+workplaces do, aren't supported.
+
+## Copying to Google Drive or OneDrive
+
+Press F1 and choose one. Scan the code on the screen with a phone, sign in, and type the short code the deck
+shows. After that, Ctrl+D copies each day's writing to its own text file.
+
+- **It is one way.** Nothing is ever deleted. If you edit a file in the cloud and then write more that day,
+  your edit is left alone and the deck starts a second file, such as `2026-12-31 (2).txt`.
+- **The deck can only see files it made,** not the rest of your account.
+- **The first copy includes every entry on the deck.**
+- **OneDrive is for personal accounts only,** not work or school ones.
+- **The sign-in is kept on the SD card,** so anyone with the card could copy it. If you lose the deck, remove
+  its access in your Google or Microsoft account. After a long gap (six months for Google, 90 days for
+  OneDrive) you may need to connect again.
+
+### App IDs
+
+Each provider needs to know which app is asking, so the settings say "Not available on this deck yet" until
+the deck has an app ID. They are left out of this repository. Put them in `/etc/e_ink_journal/apps.json`, or
+`~/.config/e_ink_journal/apps.json`:
+
+```json
+{
+  "google": {"client_id": "...", "client_secret": "..."},
+  "onedrive": {"client_id": "..."}
+}
+```
+
+- **Google:** in the Google Cloud console, enable the Drive API, set up the consent screen with only the
+  `drive.file` scope, and create an OAuth client of type "TVs and Limited Input devices". While the app's status
+  is "Testing", sign-ins last only 7 days.
+- **OneDrive:** in Microsoft Entra, register an app for personal Microsoft accounts only, allow public client
+  flows, and add the delegated permission `Files.ReadWrite.AppFolder`. The app's name becomes the folder's name.
 
 ## Sending to Twenty Three Zero
 
