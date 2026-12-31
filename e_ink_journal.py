@@ -468,8 +468,10 @@ class EInkJournal:
 
     def _open_settings(self, fd: int) -> None:
         """Show the settings until they are closed, then go back to the writing."""
-        def show(image: Image.Image) -> None:
+        def show(image: Image.Image, clean: bool) -> None:
             self.page = image
+            if clean:
+                self.partials = PARTIALS_HARD  # makes the next refresh a full one
             self.last_key = time.monotonic()  # stay awake while waiting for a phone
             self._changed.set()
 

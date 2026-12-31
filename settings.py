@@ -54,12 +54,14 @@ def qr_image(address: str, dot: int = 5) -> Image.Image | None:
 class Settings:
     """Draws the pages and reads the choices.
 
-    ``show`` puts an image on the screen. ``read`` waits up to a number of seconds for
+    ``show`` puts an image on the screen, first clearing any ghost of the last one if its
+    second argument is true. ``read`` waits up to a number of seconds for
     keys and returns them, or "". It raises Close if the keyboard has gone.
     """
 
-    def __init__(self, show: Callable[[Image.Image], None], read: Callable[[float], str], title_font, body_font) -> None:
+    def __init__(self, show: Callable[[Image.Image, bool], None], read: Callable[[float], str], title_font, body_font) -> None:
         self.show = show
+        self.leaves_ghost = False  # whether the page showing now needs clearing properly
         self.read = read
         self.title_font = title_font
         self.body_font = body_font
@@ -74,7 +76,8 @@ class Settings:
             draw.text((MARGIN, 30 + row * LINE), line[: COLUMNS + 1], font=self.body_font, fill=0)
         if picture:
             image.paste(picture, (MARGIN + 10, HEIGHT - picture.height - 12))
-        self.show(image)
+        self.show(image, self.leaves_ghost)
+        self.leaves_ghost = picture is not None  # solid black shapes, such as a QR code, leave a faint copy
 
     def keys(self) -> str:
         """Wait for a key. Gives up, and closes the settings, if none comes."""
