@@ -47,6 +47,7 @@ PARTIALS_SOFT = 30  # after this many partial refreshes, clean at the next pause
 PARTIALS_HARD = 150  # after this many, clean even mid-sentence
 IDLE_SLEEP = 300.0  # doze (panel and Wi-Fi off) after this long without typing
 ASLEEP_TICK = 60.0  # how often to look round while dozing; keys are still noticed at once
+WIFI_CHECK = 5.0  # how often to look for a leftover Wi-Fi block
 WIFI_BACK = 60.0  # after waking, how long Ctrl+D keeps trying while the Wi-Fi reconnects
 IDLE_NEW_DAY = 3 * 3600.0  # typing again after this long, on a later date, starts that day's entry
 RETRY_EVERY = 30.0  # seconds between tries at sending earlier days
@@ -67,8 +68,12 @@ def load_font(name: str, size: int) -> Any:
 class Wifi:
     """Turns the Wi-Fi off while the deck dozes, and on again when it wakes."""
 
-    def __init__(self, allowed: bool) -> None:
+    switches = Path("/sys/class/rfkill")
+
+    def __init__(self, allowed: bool, console: bool = False) -> None:
         self.allowed = allowed  # only on the deck's own console; over SSH it would cut us off
+        self.console = console
+        self.next_check = 0.0
         self.off = False
         self.back_by = 0.0  # until then, being offline may just mean it is still reconnecting
 
@@ -96,7 +101,7 @@ class Wifi:
 
     def turn_off(self) -> None:
         """Turn it off, unless it is needed."""
-        if self.allowed and not self.off and not self.in_use():
+        if self.allowed and not self.off and not self._on_usb() and not self.in_use():
             self.off = True  # first, so a half-finished attempt is still undone on waking
             if not self._rfkill("block"):
                 self.allowed = False  # don't keep trying, or fill the log
@@ -108,10 +113,38 @@ class Wifi:
             self.off = False
             self.back_by = time.monotonic() + WIFI_BACK
 
-    def reset(self) -> None:
-        """Undo a block left by a power cut while dozing, as the Pi remembers it across restarts."""
-        if self.allowed:
-            self._rfkill("unblock")
+    def _on_usb(self) -> bool:
+        """Whether a Wi-Fi adapter is a USB one. Those are left on: little is saved, and they may not come back."""
+        return any("/usb" in str(switch.resolve()) and self._is_wifi(switch) for switch in self.switches.glob("*"))
+
+    @staticmethod
+    def _is_wifi(switch: Path) -> bool:
+        try:
+            return (switch / "type").read_text().strip() == "wlan"
+        except OSError:
+            return False  # unplugged as we looked
+
+    def _blocked(self) -> bool:
+        """Whether any Wi-Fi adapter is switched off in software."""
+        for switch in self.switches.glob("*"):
+            try:
+                if self._is_wifi(switch) and (switch / "soft").read_text().strip() == "1":
+                    return True
+            except OSError:
+                pass  # unplugged as we looked
+        return False
+
+    def recover(self) -> None:
+        """Undo a block we didn't ask for. Call this often; it only looks every few seconds.
+
+        If the power is cut while dozing, the Pi remembers the block and brings it back when the
+        adapter appears. A USB adapter can appear long after the journal starts, so checking
+        once at startup isn't enough.
+        """
+        if self.console and not self.off and time.monotonic() >= self.next_check:
+            self.next_check = time.monotonic() + WIFI_CHECK
+            if self._blocked() and not self._rfkill("unblock"):
+                self.next_check += 60  # don't fill the log
 
 
 def on_console() -> bool:
@@ -206,7 +239,8 @@ class EInkJournal:
         self.page: Image.Image | None = None  # a settings page, shown in place of the writing
         self.dozing = False  # only while drawing the last page before a doze
         # JOURNAL_KEEP_WIFI=1 leaves it on, for a power bank that cuts out when little is drawn
-        self.wifi = Wifi(on_console() and not os.environ.get("JOURNAL_KEEP_WIFI"))
+        console = on_console()
+        self.wifi = Wifi(console and not os.environ.get("JOURNAL_KEEP_WIFI"), console)
         self._changed = threading.Event()
         self._stop = threading.Event()
         self._sending = threading.Lock()
@@ -459,7 +493,6 @@ class EInkJournal:
     def run(self) -> None:
         """Read keys until Ctrl+D or Ctrl+C, saving as we go."""
         fd = sys.stdin.fileno()
-        self.wifi.reset()
         if not self.outbox.days():
             self.status = "F1 for settings"  # a new deck; goes once they start typing
         self.display_text(self.text, full=True)
@@ -481,6 +514,7 @@ class EInkJournal:
             termios.tcsetattr(fd, termios.TCSANOW, mode)
             while not done:
                 self.check_date()
+                self.wifi.recover()
                 if select.select([fd], [], [], ASLEEP_TICK if self.asleep else 0.5)[0]:
                     data = os.read(fd, 1024)
                     if not data:

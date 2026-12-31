@@ -143,7 +143,8 @@ redraw, but you can carry on typing.
 This is not a full suspend: no Pi that suits this deck can suspend and then wake from a USB keyboard. On a
 Model B, the chip that runs the USB ports is one of the biggest drains, and the keyboard needs it.
 
-- **SSH can't reach a dozing deck.** Press a key first. It won't turn the Wi-Fi off while an SSH session is open.
+- **A USB Wi-Fi adapter stays on.** Only built-in Wi-Fi, as on a Zero W or Zero 2 W, is turned off.
+- **SSH can't reach a dozing deck with built-in Wi-Fi.** Press a key first. It won't turn the Wi-Fi off while an SSH session is open.
 - **If a power bank cuts out while it dozes,** too little is being drawn. Your words are already saved. Put
   `JOURNAL_KEEP_WIFI=1` before the Python command in `~/.profile` to leave the Wi-Fi on.
 - **It only dozes while the journal is open,** not after Ctrl+D. For a long break, use `sudo poweroff`; it then
