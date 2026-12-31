@@ -209,6 +209,17 @@ def test_wifi_stays_on_for_ssh_and_off_the_console(journal, radio, monkeypatch) 
     assert journal.asleep and radio == []
 
 
+def test_a_usb_adapter_is_left_on(journal, radio, monkeypatch, tmp_path) -> None:
+    real, links = tmp_path / "soc" / "usb1" / "rfkill0", tmp_path / "rfkill"
+    real.mkdir(parents=True)
+    links.mkdir()
+    (real / "type").write_text("wlan\n")
+    (links / "rfkill0").symlink_to(real)
+    monkeypatch.setattr(Wifi, "switches", links)
+    journal._doze()
+    assert journal.asleep and radio == []
+
+
 def test_a_broken_screen_still_dozes(journal, radio, monkeypatch) -> None:
     def broken() -> None:
         raise OSError("no screen")

@@ -101,7 +101,7 @@ class Wifi:
 
     def turn_off(self) -> None:
         """Turn it off, unless it is needed."""
-        if self.allowed and not self.off and not self.in_use():
+        if self.allowed and not self.off and not self._on_usb() and not self.in_use():
             self.off = True  # first, so a half-finished attempt is still undone on waking
             if not self._rfkill("block"):
                 self.allowed = False  # don't keep trying, or fill the log
@@ -113,11 +113,22 @@ class Wifi:
             self.off = False
             self.back_by = time.monotonic() + WIFI_BACK
 
+    def _on_usb(self) -> bool:
+        """Whether a Wi-Fi adapter is a USB one. Those are left on: little is saved, and they may not come back."""
+        return any("/usb" in str(switch.resolve()) and self._is_wifi(switch) for switch in self.switches.glob("*"))
+
+    @staticmethod
+    def _is_wifi(switch: Path) -> bool:
+        try:
+            return (switch / "type").read_text().strip() == "wlan"
+        except OSError:
+            return False  # unplugged as we looked
+
     def _blocked(self) -> bool:
         """Whether any Wi-Fi adapter is switched off in software."""
         for switch in self.switches.glob("*"):
             try:
-                if (switch / "type").read_text().strip() == "wlan" and (switch / "soft").read_text().strip() == "1":
+                if self._is_wifi(switch) and (switch / "soft").read_text().strip() == "1":
                     return True
             except OSError:
                 pass  # unplugged as we looked
