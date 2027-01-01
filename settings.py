@@ -54,15 +54,19 @@ def qr_image(address: str, dot: int = 5) -> Image.Image | None:
 class Settings:
     """Draws the pages and reads the choices.
 
-    ``show`` puts an image on the screen. ``read`` waits up to a number of seconds for
+    ``show`` puts an image on the screen, first clearing any ghost of the last one if its
+    second argument is true. ``read`` waits up to a number of seconds for
     keys and returns them, or "". It raises Close if the keyboard has gone.
     """
 
-    def __init__(self, show: Callable[[Image.Image], None], read: Callable[[float], str], title_font, body_font) -> None:
+    def __init__(self, show: Callable[[Image.Image, bool], None], read: Callable[[float], str], title_font, body_font,
+                 turn_off: Callable[[], None]) -> None:
         self.show = show
+        self.leaves_ghost = False  # whether the page showing now needs clearing properly
         self.read = read
         self.title_font = title_font
         self.body_font = body_font
+        self.turn_off = turn_off
 
     def page(self, title: str, lines: list[str], picture: Image.Image | None = None) -> None:
         """Show a page. A picture goes at the bottom left, under the text."""
@@ -74,7 +78,8 @@ class Settings:
             draw.text((MARGIN, 30 + row * LINE), line[: COLUMNS + 1], font=self.body_font, fill=0)
         if picture:
             image.paste(picture, (MARGIN + 10, HEIGHT - picture.height - 12))
-        self.show(image)
+        self.show(image, self.leaves_ghost)
+        self.leaves_ghost = picture is not None  # solid black shapes, such as a QR code, leave a faint copy
 
     def keys(self) -> str:
         """Wait for a key. Gives up, and closes the settings, if none comes."""
@@ -137,14 +142,19 @@ class Settings:
                         "Copy my writing to:",
                         f"2  Google Drive: {state['google']}",
                         f"3  OneDrive: {state['onedrive']}", "",
+                        "4  Turn off", "",
                         "Esc: back to writing",
                     ],
-                    "123",
+                    "1234",
                 )
                 if not choice:
                     return
                 if choice == "1":
                     self.wifi()
+                elif choice == "4":
+                    self.page("Turn off", ["Turning off...", "", "Wait 30 seconds before you", "unplug it."])
+                    self.turn_off()
+                    return
                 else:
                     self.account({"2": "google", "3": "onedrive"}[choice])
         except Close:

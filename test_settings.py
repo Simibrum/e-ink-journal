@@ -22,8 +22,11 @@ class Deck:
         self.waiting = list(keys)
         self.pages: list[list[str]] = []
         self.images = []
+        self.turned_off: list[bool] = []
+        self.cleaned: list[str] = []  # titles of pages shown with a full refresh
         self.settings = settings.Settings(
-            self.images.append, self.read, load_font("DejaVuSans-Bold.ttf", 16), load_font("DejaVuSansMono.ttf", 18)
+            self.show, self.read, load_font("DejaVuSans-Bold.ttf", 16), load_font("DejaVuSansMono.ttf", 18),
+            lambda: self.turned_off.append(True),
         )
         draw = self.settings.page
 
@@ -32,6 +35,11 @@ class Deck:
             draw(title, lines, picture)
 
         self.settings.page = page
+
+    def show(self, image, clean: bool) -> None:
+        self.images.append(image)
+        if clean:
+            self.cleaned.append(" ".join(self.pages[-1][:2]))
 
     def read(self, timeout: float) -> str:
         if not self.waiting:
@@ -54,6 +62,11 @@ def nothing_real(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list:
     monkeypatch.setattr(wifi_setup, "scan", lambda: [Network("Home", 80, "WPA2"), Network("Café", 40, "")])
     monkeypatch.setattr(wifi_setup, "join", lambda network, password="": joined.append((network.name, password)))
     return joined
+
+
+def test_turn_off() -> None:
+    deck = Deck("4", "x")
+    assert "Turning off" in deck.run() and deck.turned_off == [True] and deck.waiting == ["x"]
 
 
 def test_join_wifi(nothing_real) -> None:
@@ -102,6 +115,13 @@ def test_connect(monkeypatch) -> None:
     _pretend_sign_in(monkeypatch, [False, True])
     text = Deck("2", "", "", "x", "\x1b").run()
     assert "google.com/device" in text and "GQVQ-JKEC" in text and "Connected." in text
+
+
+def test_the_qr_code_is_cleared_once_afterwards(monkeypatch) -> None:
+    _pretend_sign_in(monkeypatch, [False, True])
+    deck = Deck("2", "", "", "x", "2", "\x1b", "\x1b")
+    deck.run()
+    assert deck.cleaned == ["Google Drive Connected.", "Settings Looking..."]
 
 
 def test_connect_cancelled_and_refused(monkeypatch) -> None:

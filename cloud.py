@@ -328,12 +328,20 @@ class CloudCopy:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_safely(self.path, json.dumps(self.records))
 
+    def pending(self) -> bool:
+        """Whether any day has words that haven't been copied. Doesn't use the network."""
+        for day in self.outbox.days():
+            data = (self.outbox.storage / f"{day}.txt").read_bytes().rstrip()
+            if data.strip() and self.records.get(day, {}).get("done") != _digest(data):
+                return True
+        return False
+
     def send(self, days: list[str] | None = None) -> tuple[int, str]:
         """Copy several days (default: all). Returns how many were copied and a problem, or ""."""
         count = 0
         try:
             for day in self.outbox.days() if days is None else days:
-                data = (self.outbox.storage / f"{day}.txt").read_bytes()
+                data = (self.outbox.storage / f"{day}.txt").read_bytes().rstrip()
                 if not data.strip() or self.records.get(day, {}).get("done") == _digest(data):
                     continue
                 if not self.provider.access:
