@@ -111,7 +111,7 @@ def test_a_full_day_doesnt_block_the_others(server: Server, box: Outbox) -> None
 
 def test_bad_token_and_no_network(server: Server, box: Outbox, monkeypatch: pytest.MonkeyPatch) -> None:
     write(box, "Words.")
-    assert box.send("wrong-token") == (0, "bad token")
+    assert box.send("wrong-token") == (0, "sign in again")
     monkeypatch.setattr(deck_sync, "URL", "http://127.0.0.1:1/")
     assert box.send("good-token") == (0, "offline")
     assert box.unsent(DAY) == "Words."

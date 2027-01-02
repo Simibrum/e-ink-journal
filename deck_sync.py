@@ -30,6 +30,8 @@ CLOCK_FLAG = Path("/run/systemd/timesync/synchronized")  # systemd makes this on
 TIMEOUT = 20.0
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
+refused = False  # whether the server turned the token down the last time it was used
+
 
 class Stop(Exception):
     """Nothing more can be sent for now. The message is short enough for the screen."""
@@ -164,8 +166,21 @@ def read_token() -> str | None:
         return None
 
 
+def save_token(token: str) -> None:
+    """Keep a new token where only the deck's own user can read it."""
+    global refused
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    before = os.umask(0o077)
+    try:
+        write_safely(TOKEN_FILE, token + "\n")
+    finally:
+        os.umask(before)
+    refused = False
+
+
 def post(piece: dict[str, str], token: str) -> None:
     """Send one piece of text."""
+    global refused
     request = urllib.request.Request(
         URL,
         data=json.dumps(piece).encode(),
@@ -180,9 +195,11 @@ def post(piece: dict[str, str], token: str) -> None:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             if json.load(response).get("date") != piece["date"]:
                 raise Stop("odd reply")  # such as a Wi-Fi login page
+        refused = False
     except urllib.error.HTTPError as error:
         if error.code == 401:
-            raise Stop("bad token") from error
+            refused = True
+            raise Stop("sign in again") from error
         if error.code == 413:
             raise Refused("day is full") from error
         if error.code == 422:

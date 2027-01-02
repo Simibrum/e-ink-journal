@@ -8,6 +8,7 @@ import pytest
 from PIL import ImageChops
 
 import cloud
+import deck_sync
 import settings
 import wifi_setup
 from deck_sync import Stop
@@ -56,6 +57,8 @@ def nothing_real(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list:
     """No real Wi-Fi or accounts. Returns the networks that were joined."""
     joined = []
     monkeypatch.setattr(cloud, "ACCOUNT_FILE", tmp_path / "cloud.json")
+    monkeypatch.setattr(deck_sync, "TOKEN_FILE", tmp_path / "token")
+    monkeypatch.setattr(deck_sync, "refused", False)
     monkeypatch.setattr(cloud, "load_app", lambda key: {"client_id": "x"})
     monkeypatch.setattr(wifi_setup, "current", lambda: "Home")
     monkeypatch.setattr(wifi_setup, "country", lambda: "GB")
@@ -65,7 +68,7 @@ def nothing_real(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list:
 
 
 def test_turn_off() -> None:
-    deck = Deck("4", "x")
+    deck = Deck("5", "x")
     assert "Turning off" in deck.run() and deck.turned_off == [True] and deck.waiting == ["x"]
 
 
@@ -130,9 +133,56 @@ def test_connect_cancelled_and_refused(monkeypatch) -> None:
     assert "turned down" in text and "Connected." not in text
 
 
-def test_every_line_fits(monkeypatch) -> None:
+def test_twenty_three_zero_connects_alongside_the_others(monkeypatch) -> None:
     _pretend_sign_in(monkeypatch, [True])
-    deck = Deck("1", "1", "p" * 63 + "\r", "x", "2", "", "x", "3", "\x1b", "\x1b")
+    monkeypatch.setattr(cloud, "connected", lambda: cloud.GoogleDrive({"client_id": "x"}))
+    deck = Deck("4", "", "x", "\x1b")
+    text = deck.run()
+    assert "Twenty Three Zero: off" in text and "Connected." in text and "replaces" not in text
+
+
+@pytest.mark.parametrize("answer, words, file_stays", [
+    (True, "Connected and working.", False),
+    (Stop("offline"), "couldn't check", False),
+    (False, "has disconnected this", True),
+])
+def test_twenty_three_zero_says_how_it_stands(monkeypatch, answer, words: str, file_stays: bool) -> None:
+    def check(self) -> bool:
+        if isinstance(answer, Stop):
+            raise answer
+        deck_sync.refused = not answer
+        return answer
+
+    monkeypatch.setattr(cloud.TwentyThreeZero, "check", check)
+    monkeypatch.setattr(cloud, "_call", lambda *args, **kwargs: (204, b""))
+    deck_sync.save_token("lprt_x")
+    _pretend_sign_in(monkeypatch, [])
+    text = Deck("4", "1", "\x1b", "\x1b").run()
+    assert "Twenty Three Zero: connected" in text and words in text
+    assert deck_sync.TOKEN_FILE.exists() == file_stays
+    assert ("Twenty Three Zero: reconnect" in text) == file_stays
+
+
+def test_disconnecting_offline_says_how_to_finish(monkeypatch) -> None:
+    def offline(*args, **kwargs):
+        raise Stop("offline")
+
+    monkeypatch.setattr(cloud, "_call", offline)
+    deck_sync.save_token("lprt_x")
+    assert "revoke the deck in the app" in Deck("4", "1", "x", "\x1b").run()
+    assert deck_sync.read_token() is None
+
+
+def test_every_line_fits(monkeypatch) -> None:
+    _pretend_sign_in(monkeypatch, [True, True])
+
+    def offline(*args, **kwargs):
+        raise Stop("offline")
+
+    monkeypatch.setattr(cloud, "_call", offline)
+    deck_sync.save_token("lprt_x")
+    deck_sync.refused = True
+    deck = Deck("1", "1", "p" * 63 + "\r", "x", "2", "", "x", "3", "\x1b", "4", "1", "x", "4", "", "x", "\x1b")
     deck.run()
     font = deck.settings.body_font
     assert all(font.getlength(line) <= 380 for page in deck.pages for line in page[1:])
@@ -141,8 +191,8 @@ def test_every_line_fits(monkeypatch) -> None:
 
 
 def test_qr_codes_are_drawn_from_their_dots() -> None:
-    first, second = (settings.qr_image(address) for address in settings._QR)
-    assert first.size == second.size == (145, 145)
+    first, second, third = (settings.qr_image(address) for address in settings._QR)
+    assert first.size == second.size == third.size == (145, 145)
     assert ImageChops.difference(first.convert("L"), second.convert("L")).getbbox()
     assert settings.qr_image("https://example.com") is None
 
