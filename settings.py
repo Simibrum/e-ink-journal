@@ -11,6 +11,7 @@ from typing import Callable
 from PIL import Image, ImageDraw
 
 import cloud
+import deck_sync
 import wifi_setup
 from deck_sync import Stop
 
@@ -29,6 +30,11 @@ _QR = {
         "1fcf467f 10538241 1743225d 1740945d 175f9f5d 104a7641 1fd5557f 0002f00 154d1812 19beb1c9 "
         "e767187 1915dd12 de86dcb 91261e9 5fd882b 93c2d0a 1fc81beb 2afb1cd 17ea7063 906d84a "
         "16d579f0 0146117 1fc5975b 10482d1b 175519f2 174f2114 17554ab9 10474b92 1fd8fb3b"
+    ),
+    "https://twenty-three-zero.com/deck": (
+        "1fc8467f 10528e41 1747235d 1745855d 175f925d 10446341 1fd5557f f2b00 15451b12 132a049 "
+        "dcd48c7 173fcf92 4c97dcb 17335149 168883b 1a880b0a 5f0194b d3a99cd 114a4da3 b12fc0a "
+        "12de59f0 1f5117 1fc69b5b 104e3d1b 175519f1 17469217 175640b9 10405f22 1fda7f7b"
     ),
 }
 
@@ -134,6 +140,7 @@ class Settings:
                 account = cloud.connected()
                 using = account.key if account else ""
                 state = {key: "connected" if key == using else "off" for key in cloud.PROVIDERS}
+                state["ttz"] = ("reconnect" if deck_sync.refused else "connected") if deck_sync.read_token() else "off"
                 self.page("Settings", ["Looking..."])
                 choice = self.choose(
                     "Settings",
@@ -141,17 +148,20 @@ class Settings:
                         "1  Wi-Fi: " + (wifi_setup.current() or "not connected"), "",
                         "Copy my writing to:",
                         f"2  Google Drive: {state['google']}",
-                        f"3  OneDrive: {state['onedrive']}", "",
-                        "4  Turn off", "",
+                        f"3  OneDrive: {state['onedrive']}",
+                        f"4  Twenty Three Zero: {state['ttz']}", "",
+                        "5  Turn off", "",
                         "Esc: back to writing",
                     ],
-                    "1234",
+                    "12345",
                 )
                 if not choice:
                     return
                 if choice == "1":
                     self.wifi()
                 elif choice == "4":
+                    self.twenty_three_zero()
+                elif choice == "5":
                     self.page("Turn off", ["Turning off...", "", "Wait 30 seconds before you", "unplug it."])
                     self.turn_off()
                     return
@@ -199,7 +209,7 @@ class Settings:
         except wifi_setup.WifiError as error:
             self.tell("Wi-Fi", *_wrap(str(error)))
 
-    # --- Google Drive and OneDrive ---
+    # --- Google Drive, OneDrive and Twenty Three Zero ---
 
     def account(self, key: str) -> None:
         """Connect or disconnect an account."""
@@ -219,7 +229,35 @@ class Settings:
             name, [f"This replaces {now.name}.", "Files already there will stay.", "", "1  Carry on", "", "Esc: back"], "1"
         ):
             return
-        provider = cloud.PROVIDERS[key](app)
+        self.connect(cloud.PROVIDERS[key](app))
+
+    def twenty_three_zero(self) -> None:
+        """Connect or disconnect the Twenty Three Zero app, which works alongside the others."""
+        provider = cloud.TwentyThreeZero()
+        name = provider.name
+        if deck_sync.read_token():
+            self.page(name, ["Checking..."])
+            try:
+                working = provider.check()
+                lines = ["Connected and working."] if working else ["The app has disconnected this", "deck."]
+            except Stop as problem:
+                working = True
+                lines = ["Connected, but couldn't check", f"just now: {problem}."]
+            options = ["1  Disconnect"] if working else ["1  Connect again"]
+            if not self.choose(name, [*lines, "", *options, "", "Esc: back"], "1"):
+                return
+            if working:
+                self.page(name, ["Disconnecting..."])
+                if provider.disconnect():
+                    self.tell(name, "Disconnected. Your writing is", "still in the app.")
+                else:
+                    self.tell(name, "Disconnected here. To finish,", "revoke the deck in the app, under", "Profile, Connected apps.")
+                return
+        self.connect(provider)
+
+    def connect(self, provider: cloud.Provider) -> None:
+        """Sign in to an account, and say how it went."""
+        name = provider.name
         self.page(name, ["Connecting..."])
         try:
             if self.sign_in(provider):

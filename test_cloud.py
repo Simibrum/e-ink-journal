@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import cloud
+import deck_sync
 from deck_sync import Outbox, Stop
 
 
@@ -114,7 +115,7 @@ def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             self.end_headers()
             self.wfile.write(data)
 
-        do_GET = do_POST = do_PUT = do_PATCH = handle_any
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
 
         def log_message(self, *args) -> None:
             pass
@@ -259,3 +260,42 @@ def test_offline(server: Pretend, copy, monkeypatch) -> None:
         monkeypatch.setattr(provider, "token_url", "http://127.0.0.1:1/token")
     write(copy, "2026-12-31", "one")
     assert copy().send() == (0, "offline")
+
+
+def test_twenty_three_zero(server: Pretend, monkeypatch, tmp_path: Path) -> None:
+    """Sign in, check and disconnect. Its token is kept apart from the Google or Microsoft account."""
+    base = f"http://127.0.0.1:{server.port}"
+    live: set[str] = set()
+
+    def answer(method: str, url: str, headers, body: bytes) -> tuple[int, object]:
+        if url == "/me":
+            token = headers.get("Authorization", "").removeprefix("Bearer ")
+            if token not in live:
+                return 401, {}
+            if method == "DELETE":
+                live.remove(token)
+                return 204, b""
+            return 200, {"connected": True}
+        status, reply = server.sign_in(url, dict(urllib.parse.parse_qsl(body.decode())))
+        reply.pop("refresh_token", None)
+        live.add(reply.get("access_token", ""))
+        return status, reply
+
+    monkeypatch.setattr(server, "answer", answer)
+    monkeypatch.setattr(deck_sync, "TOKEN_FILE", tmp_path / "config" / "token")
+    for name, value in {"device_url": f"{base}/code", "token_url": f"{base}/token", "api": base}.items():
+        monkeypatch.setattr(cloud.TwentyThreeZero, name, value)
+    server.polls = ["authorization_pending"]
+    app = cloud.TwentyThreeZero()
+    waiting = app.start()
+    assert [app.poll(waiting), app.poll(waiting)] == [False, True]
+    assert deck_sync.read_token() == "access1" and deck_sync.TOKEN_FILE.stat().st_mode & 0o777 == 0o600
+    assert cloud.connected() is None and not cloud.ACCOUNT_FILE.exists()
+    assert app.check() and not deck_sync.refused
+    live.clear()
+    assert not app.check() and deck_sync.refused
+    assert app.disconnect() and deck_sync.read_token() is None and not deck_sync.refused
+
+
+def test_twenty_three_zero_address() -> None:
+    assert cloud.TwentyThreeZero.device_url == "https://api.twenty-three-zero.com/devices/code"

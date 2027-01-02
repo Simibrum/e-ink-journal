@@ -1,4 +1,4 @@
-"""Copy the journal to the writer's own Google Drive or OneDrive.
+"""Copy the journal to the writer's own Google Drive or OneDrive, and sign in to Twenty Three Zero.
 
 One text file a day, in a folder of its own. The deck asks only for access to files it
 made, so it can't see anything else in the account. Copying is one way: nothing is ever
@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import deck_sync
 from deck_sync import TIMEOUT, Outbox, Stop, write_safely
 
 ACCOUNT_FILE = Path("~/.config/e_ink_journal/cloud.json").expanduser()
@@ -125,12 +126,16 @@ class Provider:
         if problem == "expired_token":
             raise Stop("the code ran out")
         _check(status)
+        self._finish(reply)
+        return True
+
+    def _finish(self, reply: dict[str, Any]) -> None:
+        """Keep what a finished sign-in returned."""
         if not reply.get("refresh_token"):
             raise Stop("odd reply")
         self.account = {"provider": self.key, "refresh_token": reply["refresh_token"]}
         self.access = reply.get("access_token", "")
         save_account(self.account)
-        return True
 
     def refresh(self) -> None:
         """Get a new access token. Raises Stop if the account has been disconnected."""
@@ -275,6 +280,44 @@ class OneDrive(Provider):
     def replace(self, file_id: str, data: bytes) -> None:
         status, _ = _call("PUT", f"{self._url(file_id)}:/content", self.access, data, "text/plain")
         _check(status)
+
+
+class TwentyThreeZero(Provider):
+    """The Twenty Three Zero app. Only signing in is here: deck_sync.py does the sending.
+
+    Its token can add to the writer's journal and nothing else. It can be used as well as
+    Google Drive or OneDrive, and needs no app ID.
+    """
+
+    key, name = "ttz", "Twenty Three Zero"
+    api = deck_sync.URL.partition("/daily/")[0] + "/devices"
+    device_url, token_url = f"{api}/code", f"{api}/token"
+
+    def __init__(self) -> None:
+        super().__init__({"client_id": "e-ink-journal"})
+
+    def _finish(self, reply: dict[str, Any]) -> None:
+        if not reply.get("access_token"):
+            raise Stop("odd reply")
+        deck_sync.save_token(reply["access_token"])
+
+    def check(self) -> bool:
+        """Ask the app whether this deck is still connected. Raises Stop if it can't say."""
+        status, _ = _call("GET", f"{self.api}/me", deck_sync.read_token() or "")
+        deck_sync.refused = status == 401
+        _check(status, 401)
+        return status != 401
+
+    def disconnect(self) -> bool:
+        """Forget the token here. Returns whether the app has cancelled it too."""
+        token = deck_sync.read_token()
+        deck_sync.TOKEN_FILE.unlink(missing_ok=True)
+        deck_sync.refused = False
+        try:
+            status, _ = _call("DELETE", f"{self.api}/me", token or "")
+        except Stop:
+            return False
+        return status in (204, 401)  # 401: cancelled already
 
 
 PROVIDERS: dict[str, type[Provider]] = {p.key: p for p in (GoogleDrive, OneDrive)}

@@ -11,7 +11,7 @@ It is for drafting forwards. You see the last 12 lines, and there are no arrow k
 | Backspace | deletes a letter |
 | Ctrl+W | deletes a word |
 | Ctrl+D | saves and sends, then you can carry on |
-| F1 or Ctrl+O | opens the settings: Wi-Fi, Google Drive, OneDrive and turning off |
+| F1 or Ctrl+O | opens the settings: Wi-Fi, Google Drive, OneDrive, Twenty Three Zero and turning off |
 
 ## Hardware
 
@@ -118,9 +118,13 @@ the deck has an app ID. They are left out of this repository. Put them in `/etc/
 
 ## Sending to Twenty Three Zero
 
-In the app, make a token under Profile → Connected apps → Phone shortcuts. It can only add to your
-journal, never read it, and you can revoke it there if you lose the deck. Put it on the Pi without it
-showing on screen or staying in the shell's history:
+Press F1, then 4. Scan the code on the screen with a phone, sign in, and type the short code the deck shows.
+It works alongside Google Drive or OneDrive. The deck can only add to your journal, never read it. The same
+settings page checks whether the deck is still connected, and disconnects it. If you lose the deck, revoke it in
+the app under Profile → Connected apps.
+
+Without a screen, make a token there under Phone shortcuts, and put it on the Pi without it showing or
+staying in the shell's history:
 
 ```bash
 mkdir -p ~/.config/e_ink_journal
